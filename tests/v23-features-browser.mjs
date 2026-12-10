@@ -576,6 +576,98 @@ try {
   await snapshot("bundle-imported");
   passed("environment bundle imports inside EnvironmentManager with inline status and zero toast overlap");
 
+  // 6. Standalone import window auto-opens bundle import and site import preserves sourceTabId
+  const standaloneBundleFile = resolve(profile, "standalone-bundle.json");
+  await writeFile(
+    standaloneBundleFile,
+    JSON.stringify({
+      format: "request-helper.bundle",
+      version: 1,
+      scope: "environment",
+      redacted: false,
+      exportedAt: new Date().toISOString(),
+      environments: [
+        {
+          name: "独立窗口导入",
+          rules: [
+            {
+              kind: "header",
+              key: "X-Standalone",
+              value: "ok",
+              enabled: true,
+              scope: "global",
+              pattern: "",
+              includeSubdomains: true,
+              operation: "set",
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  const { targetId: standaloneBundleId } = await cdp("Target.createTarget", {
+    url: `chrome-extension://${extensionId}/popup.html?standalone=1&view=bundle-import`,
+  });
+  const { sessionId: standaloneBundle } = await cdp("Target.attachToTarget", {
+    targetId: standaloneBundleId,
+    flatten: true,
+  });
+  await until(
+    () =>
+      evaluate(
+        standaloneBundle,
+        'document.documentElement.dataset.surface === "standalone" && !!document.querySelector(".bundle-import-panel input[type=file]")',
+      ),
+    "standalone bundle import view",
+  );
+  const { root: bundleDom } = await cdp("DOM.getDocument", {}, standaloneBundle);
+  const { nodeId: bundleFileNode } = await cdp(
+    "DOM.querySelector",
+    { nodeId: bundleDom.nodeId, selector: '.bundle-import-panel input[type="file"]' },
+    standaloneBundle,
+  );
+  await cdp(
+    "DOM.setFileInputFiles",
+    { nodeId: bundleFileNode, files: [standaloneBundleFile] },
+    standaloneBundle,
+  );
+  await until(
+    () =>
+      evaluate(
+        standaloneBundle,
+        '!!document.querySelector(".bundle-plan-row") && document.querySelector(".bundle-plan-row").textContent.includes("独立窗口导入")',
+      ),
+    "standalone bundle plan rendered",
+  );
+  await evaluate(standaloneBundle, 'document.querySelector(".bundle-import-submit").click()');
+  await until(
+    () =>
+      evaluate(
+        standaloneBundle,
+        'document.querySelector(".inline-status")?.textContent?.includes("已导入 1 个环境")',
+      ),
+    "standalone bundle imported",
+  );
+  await cdp("Target.closeTarget", { targetId: standaloneBundleId });
+
+  const { targetId: standaloneSiteId } = await cdp("Target.createTarget", {
+    url: `chrome-extension://${extensionId}/popup.html?standalone=1&view=transfer-import&target=site&sourceTabId=${ctx.tabId}`,
+  });
+  const { sessionId: standaloneSite } = await cdp("Target.attachToTarget", {
+    targetId: standaloneSiteId,
+    flatten: true,
+  });
+  await until(
+    () =>
+      evaluate(
+        standaloneSite,
+        `!!document.querySelector(".transfer-panel") && document.querySelector(".transfer-destination strong")?.textContent === ${JSON.stringify(`127.0.0.1:${port}`)}`,
+      ),
+    "standalone site transfer preserves sourceTabId context",
+  );
+  await cdp("Target.closeTarget", { targetId: standaloneSiteId });
+  passed("standalone import window handles file selection and sourceTabId site context cleanly");
+
   await writeFile(
     resolve(evidence, "report.json"),
     JSON.stringify({ checks, result: "passed" }, null, 2),

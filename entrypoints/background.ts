@@ -95,8 +95,12 @@ export default defineBackground(() => {
   async function route(message: Request) {
     await ready;
     switch (message.type) {
-      case "CONTEXT":
-        return currentContext(chrome);
+      case "CONTEXT": {
+        const payload = (message.payload || {}) as { tabId?: number };
+        const tabId =
+          typeof payload.tabId === "number" ? payload.tabId : undefined;
+        return currentContext(chrome, tabId);
+      }
       case "STATE":
         return state();
       case "SYNC":
@@ -210,10 +214,12 @@ export default defineBackground(() => {
       case "DELETE_COOKIE_SNAPSHOT":
       case "APPLY_COOKIE_SNAPSHOT":
       case "RELOAD_TAB": {
-        const context = await currentContext(chrome);
+        const payload = (message.payload || {}) as Record<string, any>;
+        const targetTabId =
+          typeof payload.tabId === "number" ? payload.tabId : undefined;
+        const context = await currentContext(chrome, targetTabId);
         if (!context) throw new Error("请先打开一个 HTTP / HTTPS 网站");
         // Bind every action to the tab shown to the user; switching tabs cannot redirect a write.
-        const payload = (message.payload || {}) as Record<string, any>;
         if (payload.url !== context.url)
           throw new Error("当前网站已变化，请重新打开插件");
         if (message.type === "COOKIES") return listCookies(chrome, context);
@@ -261,7 +267,7 @@ export default defineBackground(() => {
               conflict: payload.conflict === "skip" ? "skip" : "replace",
             });
           }
-          const fresh = await currentContext(chrome);
+          const fresh = await currentContext(chrome, targetTabId);
           if (
             !fresh ||
             fresh.url !== context.url ||

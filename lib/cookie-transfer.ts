@@ -19,7 +19,7 @@ export async function importCookies(
 ): Promise<CookieImportResult> {
   validateOptions(payload);
   if (payload.target !== "site") throw new Error("Cookie 导入类型无效");
-  const context = await currentContext(api);
+  const context = await currentContext(api, payload.tabId);
   if (!context || context.url !== payload.url)
     throw new Error("当前网站已变化，请重新打开插件");
   const cookies = await listCookies(api, context);
@@ -39,7 +39,7 @@ export async function importCookies(
       continue;
     }
     try {
-      const now = await currentContext(api);
+      const now = await currentContext(api, payload.tabId);
       if (!now || now.url !== context.url || now.storeId !== context.storeId)
         throw new Error("当前网站已变化，请返回原网站后重试");
       if (

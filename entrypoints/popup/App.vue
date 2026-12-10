@@ -52,12 +52,28 @@ import {
   type State,
 } from "../../lib/types";
 type Tab = "header" | "cookie" | "site";
+const launchQuery = new URLSearchParams(location.search);
+const standalone = launchQuery.get("standalone") === "1";
+const launchView = launchQuery.get("view");
+const launchTarget = launchQuery.get("target");
+const rawSourceTabId = launchQuery.get("sourceTabId");
+const parsedSourceTabId =
+  rawSourceTabId !== null && /^\d+$/.test(rawSourceTabId)
+    ? Number(rawSourceTabId)
+    : undefined;
+const sourceTabId = ref<number | undefined>(parsedSourceTabId);
+const initialBundleImport = ref(standalone && launchView === "bundle-import");
 const tab = ref<Tab>(
-  new URLSearchParams(location.search).get("state") === "cookies"
-    ? "site"
-    : new URLSearchParams(location.search).get("state") === "request"
-      ? "cookie"
-      : "header",
+  launchView === "transfer-import" &&
+    (launchTarget === "header" ||
+      launchTarget === "cookie" ||
+      launchTarget === "site")
+    ? launchTarget
+    : launchQuery.get("state") === "cookies"
+      ? "site"
+      : launchQuery.get("state") === "request"
+        ? "cookie"
+        : "header",
 );
 const tabs: { id: Tab; name: string }[] = [
   { id: "header", name: "Header" },
@@ -304,7 +320,10 @@ async function loadCookies() {
   if (!context.value) return;
   cookieLoading.value = true;
   try {
-    cookies.value = await request("COOKIES", { url: context.value.url });
+    cookies.value = await request("COOKIES", {
+      url: context.value.url,
+      ...(sourceTabId.value !== undefined ? { tabId: sourceTabId.value } : {}),
+    });
   } finally {
     cookieLoading.value = false;
   }
@@ -317,6 +336,7 @@ async function loadSnapshotsCount() {
   try {
     const list = await request<CookieSnapshot[]>("COOKIE_SNAPSHOTS", {
       url: context.value.url,
+      ...(sourceTabId.value !== undefined ? { tabId: sourceTabId.value } : {}),
     });
     snapshotsCount.value = list.length;
   } catch {
@@ -357,12 +377,30 @@ async function initialize() {
   loading.value = true;
   try {
     [context.value, state.value] = await Promise.all([
-      request<Context | null>("CONTEXT"),
+      request<Context | null>(
+        "CONTEXT",
+        sourceTabId.value !== undefined ? { tabId: sourceTabId.value } : undefined,
+      ),
       request<State>("STATE"),
     ]);
     void loadMatchedRules();
     if (tab.value === "site")
       await Promise.all([loadCookies(), loadSnapshotsCount()]);
+    if (standalone && launchView === "bundle-import") {
+      editorError.value = "";
+      editor.value = "environments";
+    } else if (
+      standalone &&
+      launchView === "transfer-import" &&
+      (launchTarget === "header" ||
+        launchTarget === "cookie" ||
+        launchTarget === "site")
+    ) {
+      transferMode.value = "import";
+      transferTarget.value = launchTarget;
+      editorError.value = "";
+      editor.value = "transfer";
+    }
   } catch (e) {
     error.value = e instanceof Error ? e.message : "加载失败，请重试";
   } finally {
@@ -599,6 +637,7 @@ function openCookie(cookie?: chrome.cookies.Cookie) {
 }
 function closeEditor() {
   if (!busy.value && editor.value) {
+    initialBundleImport.value = false;
     editor.value = null;
     editorError.value = "";
     restoreEditorFocus();
@@ -1519,6 +1558,8 @@ onUnmounted(() => {
           :config="state.config"
           :context="context"
           :cookies="cookies"
+          :standalone="standalone"
+          :source-tab-id="sourceTabId"
           @state="state = $event"
           @cookies="cookies = $event"
           @busy="busy = $event"
@@ -1529,6 +1570,8 @@ onUnmounted(() => {
           ref="envManagerRef"
           :config="state.config"
           :busy="busy"
+          :standalone="standalone"
+          :initial-bundle-import="initialBundleImport"
           :on-change="changeEnvironment"
           :on-import-bundle="importEnvironmentBundle"
         />

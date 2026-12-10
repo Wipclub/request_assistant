@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   Check,
   Copy,
@@ -13,6 +13,10 @@ import {
 } from "lucide-vue-next";
 import UiSelect from "./UiSelect.vue";
 import {
+  isEphemeralActionPopup,
+  openStandaloneImportWindow,
+} from "../../../lib/client";
+import {
   bundleSnapshot,
   exportBundle,
   MAX_IMPORT_BYTES,
@@ -22,6 +26,8 @@ import type { Config, EnvironmentCommand } from "../../../lib/types";
 const props = defineProps<{
   config: Config;
   busy: boolean;
+  standalone?: boolean;
+  initialBundleImport?: boolean;
   onChange: (command: EnvironmentCommand) => Promise<void>;
   onImportBundle: (payload: {
     text: string;
@@ -51,6 +57,9 @@ const bundleText = ref("");
 const bundleConflict = ref<"skip" | "replace">("skip");
 const bundleFileInput = ref<HTMLInputElement>();
 const bundleTextarea = ref<HTMLTextAreaElement>();
+const chooseBundleBtn = ref<HTMLButtonElement>();
+const inActionPopup = ref(false);
+const draggingFile = ref(false);
 let statusTimer: ReturnType<typeof setTimeout> | undefined;
 let formTrigger: HTMLElement | null = null;
 const bundlePlan = computed(() => {
@@ -211,18 +220,41 @@ function closeBundleImport() {
     if (formTrigger?.isConnected) formTrigger.focus({ preventScroll: true });
   });
 }
+async function loadBundleFile(file: File) {
+  error.value = "";
+  if (file.size > MAX_IMPORT_BYTES) throw new Error("文件不能超过 1 MB");
+  bundleText.value = await file.text();
+}
 async function chooseBundleFile(event: Event) {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file) return;
   try {
-    if (file.size > MAX_IMPORT_BYTES) throw new Error("文件不能超过 1 MB");
-    bundleText.value = await file.text();
+    await loadBundleFile(file);
   } catch (e) {
     error.value = e instanceof Error ? e.message : "无法读取文件";
   } finally {
     input.value = "";
   }
+}
+async function dropBundleFile(event: DragEvent) {
+  draggingFile.value = false;
+  if (props.busy) return;
+  const file = event.dataTransfer?.files?.[0];
+  if (!file) return;
+  try {
+    await loadBundleFile(file);
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : "无法读取文件";
+  }
+}
+function triggerBundleFile() {
+  if (props.busy) return;
+  if (inActionPopup.value) {
+    void openStandaloneImportWindow({ view: "bundle-import" });
+    return;
+  }
+  bundleFileInput.value?.click();
 }
 async function submitBundleImport() {
   if (props.busy || !bundlePlan.value?.ok) return;
@@ -262,6 +294,24 @@ function handleEscape(): boolean {
   return false;
 }
 defineExpose({ handleEscape });
+onMounted(async () => {
+  if (props.initialBundleImport) {
+    editing.value = null;
+    deleting.value = "";
+    error.value = "";
+    statusMessage.value = "";
+    bundleText.value = "";
+    importingBundle.value = true;
+  }
+  inActionPopup.value = await isEphemeralActionPopup();
+  if (props.initialBundleImport) {
+    await nextTick();
+    chooseBundleBtn.value?.focus();
+    chooseBundleBtn.value
+      ?.closest(".bundle-import-panel")
+      ?.scrollIntoView({ block: "nearest" });
+  }
+});
 onUnmounted(() => {
   clearTimeout(statusTimer);
 });
@@ -521,18 +571,33 @@ onUnmounted(() => {
       @submit.prevent="submitBundleImport"
     >
       <h3>导入环境备份包</h3>
-      <div class="field">
-        <label for="bundle-import-text">
-          粘贴备份包 JSON
-          <button
+      <p v-if="standalone" class="info-box">
+        <Info :size="16" />独立窗口模式：点击「选择文件」或拖入文件即可导入，窗口不会自动关闭。
+      </p>
+      <div
+        class="field import-dropzone"
+        :class="{ 'is-dragging': draggingFile }"
+        @dragover.prevent="draggingFile = true"
+        @dragleave="draggingFile = false"
+        @drop.prevent="dropBundleFile"
+      >
+        <div class="values-heading">
+          <label for="bundle-import-text">粘贴备份包 JSON</label
+          ><button
+            ref="chooseBundleBtn"
             type="button"
             class="text-button"
             :disabled="busy"
-            @click="bundleFileInput?.click()"
+            :title="
+              inActionPopup
+                ? '将在独立窗口中选择文件，避免弹窗自动关闭'
+                : '从本地文件读取备份包 JSON'
+            "
+            @click="triggerBundleFile"
           >
             <FileUp :size="14" />选择文件
           </button>
-        </label>
+        </div>
         <input
           ref="bundleFileInput"
           class="visually-hidden"
@@ -549,7 +614,7 @@ onUnmounted(() => {
           rows="4"
           spellcheck="false"
           :disabled="busy"
-          placeholder='粘贴 request-helper.bundle 格式的 JSON'
+          placeholder='粘贴或拖入 request-helper.bundle 格式的 JSON 文件'
         />
       </div>
       <div class="field">

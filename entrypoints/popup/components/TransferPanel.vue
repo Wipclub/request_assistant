@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   Check,
   Copy,
@@ -11,7 +11,11 @@ import {
   RefreshCw,
 } from "lucide-vue-next";
 import UiSelect from "./UiSelect.vue";
-import { request } from "../../../lib/client";
+import {
+  isEphemeralActionPopup,
+  openStandaloneImportWindow,
+  request,
+} from "../../../lib/client";
 import { isCurlCommand, parseCurl } from "../../../lib/curl";
 import {
   cookieSnapshot,
@@ -32,6 +36,8 @@ const props = defineProps<{
   config: Config;
   context: Context | null;
   cookies: chrome.cookies.Cookie[];
+  standalone?: boolean;
+  sourceTabId?: number;
 }>();
 const emit = defineEmits<{
   done: [message: string];
@@ -49,6 +55,9 @@ const busy = ref(false);
 const reveal = ref(false);
 const copied = ref(false);
 const fileInput = ref<HTMLInputElement>();
+const chooseFileBtn = ref<HTMLButtonElement>();
+const inActionPopup = ref(false);
+const draggingFile = ref(false);
 let copyTimer: ReturnType<typeof setTimeout> | undefined;
 const options = ref<ImportOptions>({
   target: props.target,
@@ -181,19 +190,46 @@ function inspect() {
     error.value = e instanceof Error ? e.message : "解析失败";
   }
 }
+async function loadSelectedFile(file: File) {
+  error.value = "";
+  if (file.size > MAX_IMPORT_BYTES) throw new Error("文件不能超过 1 MB");
+  text.value = await file.text();
+  feedback.value = `已读取 ${file.name}`;
+}
 async function chooseFile(event: Event) {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file) return;
   try {
-    if (file.size > MAX_IMPORT_BYTES) throw new Error("文件不能超过 1 MB");
-    text.value = await file.text();
-    feedback.value = `已读取 ${file.name}`;
+    await loadSelectedFile(file);
   } catch (e) {
     error.value = e instanceof Error ? e.message : "无法读取文件";
   } finally {
     input.value = "";
   }
+}
+async function dropFile(event: DragEvent) {
+  draggingFile.value = false;
+  if (busy.value) return;
+  const file = event.dataTransfer?.files?.[0];
+  if (!file) return;
+  try {
+    await loadSelectedFile(file);
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : "无法读取文件";
+  }
+}
+function triggerChooseFile() {
+  if (busy.value) return;
+  if (inActionPopup.value) {
+    void openStandaloneImportWindow({
+      view: "transfer-import",
+      target: props.target,
+      sourceTabId: props.sourceTabId ?? props.context?.tabId,
+    });
+    return;
+  }
+  fileInput.value?.click();
 }
 async function submit() {
   if (busy.value) return;
@@ -205,6 +241,7 @@ async function submit() {
     text: text.value,
     environmentId: props.config.activeEnvironmentId,
     url: props.context?.url,
+    ...(props.sourceTabId !== undefined ? { tabId: props.sourceTabId } : {}),
     expected: expected.value,
   };
   try {
@@ -265,6 +302,13 @@ function handleEscape(): boolean {
   return false;
 }
 defineExpose({ handleEscape });
+onMounted(async () => {
+  inActionPopup.value = await isEphemeralActionPopup();
+  if (props.standalone && props.mode === "import") {
+    await nextTick();
+    chooseFileBtn.value?.focus();
+  }
+});
 onUnmounted(() => {
   clearTimeout(copyTimer);
 });
@@ -289,18 +333,35 @@ function download() {
       </p>
       <template v-if="mode === 'import'">
         <template v-if="!preview">
-          <div class="field transfer-source">
-            <label for="import-text"
-              >{{ target === "header" ? "粘贴 Header" : "粘贴 Cookie"
-              }}<button
+          <p v-if="standalone" class="info-box">
+            <Info :size="16" />独立窗口模式：点击「选择文件」或拖入文件即可导入，窗口不会自动关闭。
+          </p>
+          <div
+            class="field transfer-source import-dropzone"
+            :class="{ 'is-dragging': draggingFile }"
+            @dragover.prevent="draggingFile = true"
+            @dragleave="draggingFile = false"
+            @drop.prevent="dropFile"
+          >
+            <div class="values-heading">
+              <label for="import-text">{{
+                target === "header" ? "粘贴 Header" : "粘贴 Cookie"
+              }}</label
+              ><button
+                ref="chooseFileBtn"
                 type="button"
                 class="text-button"
                 :disabled="busy"
-                @click="fileInput?.click()"
+                :title="
+                  inActionPopup
+                    ? '将在独立窗口中选择文件，避免弹窗自动关闭'
+                    : '从本地文件读取导入内容'
+                "
+                @click="triggerChooseFile"
               >
                 <FileUp :size="14" />选择文件
-              </button></label
-            >
+              </button>
+            </div>
             <input
               ref="fileInput"
               class="visually-hidden"

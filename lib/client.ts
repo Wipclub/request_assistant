@@ -390,6 +390,53 @@ async function previewRequest(type: string, payload: any): Promise<any> {
   localStorage.setItem(key, JSON.stringify(config));
   return state();
 }
+export async function isEphemeralActionPopup(): Promise<boolean> {
+  if (location.protocol !== "chrome-extension:") return false;
+  if (new URLSearchParams(location.search).get("standalone") === "1")
+    return false;
+  if (typeof chrome?.tabs?.getCurrent !== "function") return false;
+  try {
+    const tab = await chrome.tabs.getCurrent();
+    return !tab;
+  } catch {
+    return false;
+  }
+}
+
+export async function openStandaloneImportWindow(params: {
+  view: "bundle-import" | "transfer-import";
+  target?: "header" | "cookie" | "site";
+  sourceTabId?: number;
+}): Promise<void> {
+  if (location.protocol !== "chrome-extension:" || !chrome?.runtime?.getURL)
+    return;
+  const search = new URLSearchParams({
+    standalone: "1",
+    view: params.view,
+  });
+  if (params.target) search.set("target", params.target);
+  if (params.sourceTabId !== undefined)
+    search.set("sourceTabId", String(params.sourceTabId));
+  const url = chrome.runtime.getURL(`popup.html?${search.toString()}`);
+  try {
+    if (chrome.windows?.create) {
+      await chrome.windows.create({
+        url,
+        type: "popup",
+        width: 500,
+        height: 640,
+        focused: true,
+      });
+      return;
+    }
+  } catch {
+    /* Fall back to opening a browser tab when windows API cannot create a popup. */
+  }
+  if (chrome.tabs?.create) {
+    await chrome.tabs.create({ url, active: true });
+  }
+}
+
 export async function request<T>(type: string, payload?: unknown): Promise<T> {
   if (preview) return previewRequest(type, payload);
   const result = await chrome.runtime.sendMessage({ type, payload });

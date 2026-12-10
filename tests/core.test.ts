@@ -341,3 +341,22 @@ test("partition keys persist and concurrent site changes are detected", async ()
     /更优先/,
   );
 });
+test("currentContext resolves explicit tabId via tabs.get for standalone windows", async () => {
+  const api = {
+    tabs: {
+      query: async () => [{ id: 1, url: "https://wrong.example.com/" }],
+      get: async (id: number) => ({
+        id,
+        url: "https://right.example.com/orders",
+      }),
+    },
+    cookies: {
+      getAllCookieStores: async () => [{ id: "store-9", tabIds: [77] }],
+      getPartitionKey: async () => ({ partitionKey: undefined }),
+    },
+  } as unknown as typeof chrome;
+  const ctx = await currentContext(api, 77);
+  assert.equal(ctx?.tabId, 77);
+  assert.equal(ctx?.hostname, "right.example.com");
+  assert.equal(ctx?.storeId, "store-9");
+});

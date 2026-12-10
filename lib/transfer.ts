@@ -24,6 +24,7 @@ export interface ImportRequest extends ImportOptions {
   environmentId: string;
   expected: string;
   url?: string;
+  tabId?: number;
 }
 export interface ImportRow<T> {
   item: T;

@@ -28,14 +28,14 @@
 /* Chrome derives action-popup size from the document, before Vue mounts.
    Keep a concrete intrinsic size; viewport-relative width would feed Chrome's
    provisional 25px popup width back into its own sizing algorithm. */
-html:not([data-surface="preview"]) {
+html:not([data-surface="preview"]):not([data-surface="standalone"]) {
   width: 480px;
   min-width: 480px;
   height: 600px;
   min-height: 600px;
   overflow: hidden;
 }
-html:not([data-surface="preview"]) body {
+html:not([data-surface="preview"]):not([data-surface="standalone"]) body {
   width: 480px;
   min-width: 480px;
   height: 600px;
@@ -43,8 +43,17 @@ html:not([data-surface="preview"]) body {
   overflow: hidden;
 }
 /* Keep actions inside a shorter native popup without changing its intrinsic size. */
-html:not([data-surface="preview"]) #app {
+html:not([data-surface="preview"]):not([data-surface="standalone"]) #app {
   height: min(600px, 100vh);
+}
+html[data-surface="standalone"],
+html[data-surface="standalone"] body {
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  overflow: hidden;
 }
 #app {
   height: 100%;
@@ -2707,6 +2716,17 @@ button:disabled svg:not(.spinning) {
 .editor-feedback:has(.editor-error),
 .editor-feedback:has(.editor-conflict-note) {
   padding-bottom: 2px;
+}
+.import-dropzone {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.import-dropzone.is-dragging textarea {
+  border-color: var(--accent);
+  background: var(--soft);
+  box-shadow: 0 0 0 3px #087f731f;
 }
 .editor-feedback + .editor-footer {
   border-top: 0;
