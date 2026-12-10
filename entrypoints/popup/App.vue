@@ -2,14 +2,15 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from "vue";
 import {
   ArrowLeft,
+  Camera,
   Check,
   ChevronDown,
   Cookie,
+  Copy,
   Eye,
   EyeOff,
   Globe2,
   Info,
-  LockKeyhole,
   Pencil,
   Plus,
   RefreshCw,
@@ -25,17 +26,29 @@ import UiSelect, {
 } from "./components/UiSelect.vue";
 import RuleActions from "./components/RuleActions.vue";
 import TransferPanel from "./components/TransferPanel.vue";
-import type { TransferTarget } from "../../lib/transfer";
+import CookieCopyPanel from "./components/CookieCopyPanel.vue";
+import CookieSnapshotsPanel from "./components/CookieSnapshotsPanel.vue";
+import { isSensitiveRule, type TransferTarget } from "../../lib/transfer";
 import EnvironmentManager from "./components/EnvironmentManager.vue";
-import { matchesRule, validateRule } from "../../lib/rules";
+import {
+  canAppendHeader,
+  matchesRule,
+  normalizeHost,
+  validateRule,
+} from "../../lib/rules";
 import {
   emptyConfig,
   activeRules,
+  type CookieSnapshot,
   type EnvironmentCommand,
   type Context,
   type CookieInput,
+  type MatchedRuleHit,
+  type MatchedRulesReport,
+  type ResourceScope,
   type Rule,
   type RuleKind,
+  type RuleOperation,
   type State,
 } from "../../lib/types";
 type Tab = "header" | "cookie" | "site";
@@ -58,6 +71,8 @@ const state = ref<State>({
 });
 const context = ref<Context | null>(null);
 const cookies = ref<chrome.cookies.Cookie[]>([]);
+const matchedHits = ref<Record<string, MatchedRuleHit>>({});
+const snapshotsCount = ref(0);
 const loading = ref(true);
 const busy = ref(false);
 const inlineSaving = ref("");
@@ -68,10 +83,28 @@ const query = ref("");
 const scopeFilter = ref("all");
 const revealed = reactive(new Set<string>());
 const confirmDelete = ref("");
-const editor = ref<"rule" | "site" | "environments" | "transfer" | null>(null);
+const recentlySavedId = ref("");
+const copiedCookieId = ref("");
+const editor = ref<
+  | "rule"
+  | "site"
+  | "environments"
+  | "transfer"
+  | "cookie-copy"
+  | "cookie-snapshots"
+  | null
+>(null);
+const duplicateMode = ref(false);
+const ruleAdvanced = ref(false);
 const editorError = ref("");
 const transferMode = ref<"import" | "export">("import");
 const transferTarget = ref<TransferTarget>("header");
+const envManagerRef = ref<InstanceType<typeof EnvironmentManager> | null>(null);
+const transferPanelRef = ref<InstanceType<typeof TransferPanel> | null>(null);
+const cookieCopyRef = ref<InstanceType<typeof CookieCopyPanel> | null>(null);
+const cookieSnapshotsRef = ref<InstanceType<
+  typeof CookieSnapshotsPanel
+> | null>(null);
 const form = reactive<Rule>({
   id: "",
   kind: "header",
@@ -82,6 +115,8 @@ const form = reactive<Rule>({
   pattern: "",
   includeSubdomains: true,
   operation: "set",
+  pathPrefix: "",
+  resourceScope: "all",
 });
 const valueDrafts = ref<string[]>([""]);
 const aliasDrafts = ref<string[]>([""]);
@@ -131,6 +166,10 @@ const cookieForm = reactive<CookieInput>({
 const expiry = ref("");
 const advanced = ref(false);
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+let noticeRemaining = 4500;
+let noticeStartedAt = 0;
+let savedTimer: ReturnType<typeof setTimeout> | undefined;
+let copyCookieTimer: ReturnType<typeof setTimeout> | undefined;
 const siteCookieId = (c: chrome.cookies.Cookie) =>
   JSON.stringify([c.name, c.domain, c.path, c.partitionKey, c.storeId]);
 const currentRules = computed(() => activeRules(state.value.config));
@@ -163,7 +202,7 @@ const filteredRules = computed(() =>
     (r) =>
       (scopeFilter.value !== "current" ||
         (context.value && matchesRule(r, context.value.url))) &&
-      `${r.key} ${r.value} ${(r.values || []).join(" ")} ${(r.valueAliases || []).join(" ")} ${r.pattern}`
+      `${r.key} ${r.value} ${(r.values || []).join(" ")} ${(r.valueAliases || []).join(" ")} ${r.pattern} ${r.pathPrefix || ""}`
         .toLowerCase()
         .includes(query.value.toLowerCase()),
   ),
@@ -179,15 +218,67 @@ const listCount = computed(() =>
   tab.value === "site" ? cookies.value.length : allKindRules.value.length,
 );
 const tabIndex = computed(() => tabs.findIndex((t) => t.id === tab.value));
-const isSensitive = (r: Rule) =>
-  r.kind === "cookie" ||
-  /authorization|token|secret|password|api[-_]?key/i.test(r.key);
-function flash(message: string) {
-  notice.value = message;
+const isSensitive = (r: Rule) => isSensitiveRule(r);
+function ruleIdentityKey(
+  rule: Pick<
+    Rule,
+    | "kind"
+    | "key"
+    | "scope"
+    | "pattern"
+    | "includeSubdomains"
+    | "pathPrefix"
+    | "resourceScope"
+  >,
+): string {
+  let pattern = (rule.pattern || "").trim();
+  if (rule.scope === "domain") {
+    try {
+      pattern = normalizeHost(pattern);
+    } catch {
+      pattern = pattern.toLowerCase();
+    }
+  } else if (rule.scope === "global") {
+    pattern = "";
+  }
+  const path = rule.scope === "regex" ? "" : (rule.pathPrefix || "").trim();
+  const normalizedPath = path && path !== "/" ? path : "";
+  const resScope =
+    rule.resourceScope && rule.resourceScope !== "all"
+      ? rule.resourceScope
+      : "all";
+  return `${rule.kind}|${rule.kind === "cookie" ? "cookie" : rule.key.trim().toLowerCase()}|${rule.scope}|${pattern}|${rule.scope === "domain" ? !!rule.includeSubdomains : ""}|${normalizedPath}|${resScope}`;
+}
+const duplicateRuleConflict = computed(() => {
+  if (editor.value !== "rule") return false;
+  const target = ruleIdentityKey(form);
+  return currentRules.value.some(
+    (r) => r.id !== form.id && ruleIdentityKey(r) === target,
+  );
+});
+function scheduleNotice(duration: number) {
   clearTimeout(noticeTimer);
+  noticeRemaining = duration;
+  noticeStartedAt = Date.now();
   noticeTimer = setTimeout(() => {
     notice.value = "";
-  }, 3000);
+  }, duration);
+}
+function flash(message: string) {
+  notice.value = message;
+  scheduleNotice(4500);
+}
+function pauseNotice() {
+  if (!notice.value) return;
+  clearTimeout(noticeTimer);
+  noticeRemaining = Math.max(
+    800,
+    noticeRemaining - (Date.now() - noticeStartedAt),
+  );
+}
+function resumeNotice() {
+  if (!notice.value) return;
+  scheduleNotice(noticeRemaining);
 }
 async function run(fn: () => Promise<void>, local = false) {
   if (busy.value) return;
@@ -218,6 +309,35 @@ async function loadCookies() {
     cookieLoading.value = false;
   }
 }
+async function loadSnapshotsCount() {
+  if (!context.value) {
+    snapshotsCount.value = 0;
+    return;
+  }
+  try {
+    const list = await request<CookieSnapshot[]>("COOKIE_SNAPSHOTS", {
+      url: context.value.url,
+    });
+    snapshotsCount.value = list.length;
+  } catch {
+    snapshotsCount.value = 0;
+  }
+}
+async function loadMatchedRules() {
+  try {
+    const report = await request<MatchedRulesReport>("MATCHED_RULES", {
+      tabId: context.value?.tabId,
+    });
+    matchedHits.value = report.hits || {};
+  } catch {
+    matchedHits.value = {};
+  }
+}
+function formatHitTime(hit: MatchedRuleHit): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const d = new Date(hit.lastTimeStamp);
+  return `当前标签页累计命中 ${hit.count} 次（最近 ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}）`;
+}
 async function changeTab(id: Tab) {
   tab.value = id;
   query.value = "";
@@ -225,9 +345,11 @@ async function changeTab(id: Tab) {
   error.value = "";
   if (id === "site") {
     try {
-      await loadCookies();
+      await Promise.all([loadCookies(), loadSnapshotsCount()]);
     } catch (e) {
-      error.value = e instanceof Error ? e.message : "读取 Cookie 失败";
+      if (tab.value === "site") {
+        error.value = e instanceof Error ? e.message : "读取 Cookie 失败";
+      }
     }
   }
 }
@@ -238,7 +360,9 @@ async function initialize() {
       request<Context | null>("CONTEXT"),
       request<State>("STATE"),
     ]);
-    if (tab.value === "site") await loadCookies();
+    void loadMatchedRules();
+    if (tab.value === "site")
+      await Promise.all([loadCookies(), loadSnapshotsCount()]);
   } catch (e) {
     error.value = e instanceof Error ? e.message : "加载失败，请重试";
   } finally {
@@ -246,11 +370,21 @@ async function initialize() {
   }
 }
 function scopeName(r: Rule) {
-  return r.scope === "global"
-    ? "所有网站"
-    : r.scope === "regex"
-      ? `旧版正则 · ${r.pattern}`
-      : `${r.pattern}${r.includeSubdomains ? " 及子域" : ""}`;
+  const base =
+    r.scope === "global"
+      ? "所有网站"
+      : r.scope === "regex"
+        ? `旧版正则 · ${r.pattern}`
+        : `${r.pattern}${r.includeSubdomains ? " 及子域" : ""}`;
+  const extras = [
+    r.pathPrefix ? r.pathPrefix : "",
+    r.resourceScope === "api"
+      ? "仅 API"
+      : r.resourceScope === "document"
+        ? "仅文档"
+        : "",
+  ].filter(Boolean);
+  return extras.length ? `${base} · ${extras.join(" · ")}` : base;
 }
 function matching(r: Rule) {
   return context.value && matchesRule(r, context.value.url);
@@ -259,38 +393,99 @@ function toggleReveal(id: string) {
   if (revealed.has(id)) revealed.delete(id);
   else revealed.add(id);
 }
+async function copyCookieValue(cookie: chrome.cookies.Cookie) {
+  try {
+    await navigator.clipboard.writeText(cookie.value);
+    const id = siteCookieId(cookie);
+    copiedCookieId.value = id;
+    clearTimeout(copyCookieTimer);
+    copyCookieTimer = setTimeout(() => {
+      if (copiedCookieId.value === id) copiedCookieId.value = "";
+    }, 1800);
+    flash(`已复制 ${cookie.name} 的值`);
+  } catch {
+    error.value = "无法访问剪贴板";
+  }
+}
 const editorReturnFocus = ref<HTMLElement | null>(null);
-async function focusEditor() {
+function restoreEditorFocus() {
+  void nextTick(() => {
+    const target = editorReturnFocus.value;
+    if (target?.isConnected) target.focus({ preventScroll: true });
+    else document.querySelector<HTMLElement>(".add-button")?.focus();
+  });
+}
+async function focusEditor(returnTarget?: HTMLElement | null) {
   notice.value = "";
-  editorReturnFocus.value = document.activeElement as HTMLElement;
+  editorReturnFocus.value =
+    returnTarget ?? (document.activeElement as HTMLElement);
   await nextTick();
-  document
-    .querySelector<HTMLElement>(
-      ".editor input:not([disabled]):not([type=file]), .editor textarea:not([disabled]), .environment-manager .environment-choice, .export-copy",
-    )
-    ?.focus();
+  const candidates = [
+    ...document.querySelectorAll<HTMLElement>(
+      ".editor input:not([disabled]):not([type=file]), .editor textarea:not([disabled]), .environment-manager .environment-choice:not([disabled]), .export-copy:not([disabled])",
+    ),
+  ].filter((el) => !el.closest("[inert]"));
+  (
+    candidates[0] ??
+    document.querySelector<HTMLElement>(".editor .editor-header button")
+  )?.focus();
 }
 async function openTransfer(mode: "import" | "export") {
+  const returnTarget = document.querySelector<HTMLElement>(
+    ".action-menu-trigger",
+  );
   await run(async () => {
     state.value = await request<State>("STATE");
     if (tab.value === "site") await loadCookies();
     transferMode.value = mode;
     transferTarget.value = tab.value;
     editor.value = "transfer";
-    void focusEditor();
+    void focusEditor(returnTarget);
   });
 }
 function transferDone(message: string) {
   editor.value = null;
+  void loadMatchedRules();
   flash(message);
-  void nextTick(() =>
-    document.querySelector<HTMLElement>(".import-button")?.focus(),
-  );
+  restoreEditorFocus();
 }
 function openEnvironments() {
+  const returnTarget = document.querySelector<HTMLElement>(
+    ".environment-picker .select-trigger",
+  );
   editor.value = "environments";
   editorError.value = "";
-  void focusEditor();
+  void focusEditor(returnTarget);
+}
+function openCookieCopy() {
+  if (!context.value) return;
+  editor.value = "cookie-copy";
+  editorError.value = "";
+  void focusEditor(document.activeElement as HTMLElement | null);
+}
+function openCookieSnapshots() {
+  if (!context.value) return;
+  editor.value = "cookie-snapshots";
+  editorError.value = "";
+  void focusEditor(document.activeElement as HTMLElement | null);
+}
+async function importEnvironmentBundle(payload: {
+  text: string;
+  conflict: "skip" | "replace";
+  expected: string;
+}) {
+  if (busy.value) throw new Error("正在处理，请稍后");
+  notice.value = "";
+  busy.value = true;
+  try {
+    state.value = await request<State>("IMPORT_BUNDLE", payload);
+    query.value = "";
+    revealed.clear();
+    confirmDelete.value = "";
+    void loadMatchedRules();
+  } finally {
+    busy.value = false;
+  }
 }
 async function changeEnvironment(command: EnvironmentCommand) {
   if (busy.value) throw new Error("正在处理，请稍后");
@@ -301,6 +496,7 @@ async function changeEnvironment(command: EnvironmentCommand) {
     query.value = "";
     revealed.clear();
     confirmDelete.value = "";
+    void loadMatchedRules();
     const name = state.value.config.environments.find(
       (e) => e.id === state.value.config.activeEnvironmentId,
     )!.name;
@@ -324,11 +520,18 @@ async function selectEnvironment(id: string) {
     error.value = e instanceof Error ? e.message : "环境切换失败";
   }
 }
-function openRule(rule?: Rule) {
+function openRule(rule?: Rule, options?: { duplicate?: boolean }) {
+  const duplicate = !!options?.duplicate;
+  duplicateMode.value = duplicate;
   Object.assign(
     form,
     rule
-      ? { ...rule }
+      ? {
+          ...rule,
+          id: duplicate ? "" : rule.id,
+          pathPrefix: rule.pathPrefix || "",
+          resourceScope: rule.resourceScope || "all",
+        }
       : {
           id: "",
           environmentId: state.value.config.activeEnvironmentId,
@@ -340,6 +543,8 @@ function openRule(rule?: Rule) {
           pattern: context.value?.host || "",
           includeSubdomains: true,
           operation: "set",
+          pathPrefix: "",
+          resourceScope: "all" as ResourceScope,
         },
   );
   // Reset optional fields as Object.assign does not remove fields from the previous editor.
@@ -353,10 +558,18 @@ function openRule(rule?: Rule) {
     0,
     valueDrafts.value.indexOf(rule?.value ?? ""),
   );
+  ruleAdvanced.value = !!(
+    rule?.pathPrefix ||
+    (rule?.resourceScope && rule.resourceScope !== "all")
+  );
   editor.value = "rule";
   editorError.value = "";
   advanced.value = false;
-  void focusEditor();
+  void focusEditor().then(() => {
+    if (duplicate && form.kind === "header") {
+      document.querySelector<HTMLInputElement>("#rule-key")?.select();
+    }
+  });
 }
 function openCookie(cookie?: chrome.cookies.Cookie) {
   if (!context.value) return;
@@ -388,32 +601,38 @@ function closeEditor() {
   if (!busy.value && editor.value) {
     editor.value = null;
     editorError.value = "";
-    void nextTick(() => {
-      const target = editorReturnFocus.value;
-      if (target?.isConnected) target.focus({ preventScroll: true });
-      else document.querySelector<HTMLElement>(".add-button")?.focus();
-    });
+    restoreEditorFocus();
   }
 }
 async function save() {
   await run(async () => {
+    let savedId = "";
     if (editor.value === "rule") {
       const value = validateRule({
         ...form,
-        ...(form.kind === "header"
-          ? {
-              value: valueDrafts.value[selectedValueIndex.value] ?? "",
-              valueAliases: aliasDrafts.value.some((alias) => alias.trim())
-                ? [...aliasDrafts.value]
-                : undefined,
-              values:
-                valueDrafts.value.length > 1
-                  ? [...valueDrafts.value]
+        pathPrefix: form.scope === "regex" ? undefined : form.pathPrefix,
+        ...(form.operation === "remove"
+          ? { value: "", values: undefined, valueAliases: undefined }
+          : form.kind === "header"
+            ? {
+                value: valueDrafts.value[selectedValueIndex.value] ?? "",
+                valueAliases: aliasDrafts.value.some((alias) => alias.trim())
+                  ? [...aliasDrafts.value]
                   : undefined,
-            }
-          : { values: undefined, valueAliases: undefined }),
+                values:
+                  valueDrafts.value.length > 1
+                    ? [...valueDrafts.value]
+                    : undefined,
+              }
+            : { values: undefined, valueAliases: undefined }),
       });
+      const existingIds = new Set(state.value.config.rules.map((r) => r.id));
       state.value = await request<State>("SAVE_RULE", value);
+      void loadMatchedRules();
+      savedId =
+        value.id ||
+        state.value.config.rules.find((r) => !existingIds.has(r.id))?.id ||
+        "";
       flash(
         state.value.config.enabled && value.enabled
           ? "规则已保存，后续匹配请求将使用新配置"
@@ -430,9 +649,37 @@ async function save() {
             : undefined,
         },
       });
+      const matchedCookie = cookies.value.find(
+        (c) =>
+          c.name === cookieForm.name &&
+          c.path === cookieForm.path &&
+          c.domain.replace(/^\./, "").toLowerCase() ===
+            cookieForm.domain.replace(/^\./, "").toLowerCase(),
+      );
+      savedId = matchedCookie ? siteCookieId(matchedCookie) : "";
       flash("Cookie 已写入并读回验证");
     }
     editor.value = null;
+    if (savedId) {
+      recentlySavedId.value = savedId;
+      clearTimeout(savedTimer);
+      savedTimer = setTimeout(() => {
+        if (recentlySavedId.value === savedId) recentlySavedId.value = "";
+      }, 1800);
+    }
+    void nextTick(() => {
+      const row = savedId
+        ? document.querySelector<HTMLElement>(
+            `[data-item-id="${CSS.escape(savedId)}"]`,
+          )
+        : null;
+      row?.scrollIntoView({ block: "nearest" });
+      const editBtn = row?.querySelector<HTMLElement>(
+        '.row-actions button[title^="编辑"]',
+      );
+      if (editBtn) editBtn.focus({ preventScroll: true });
+      else restoreEditorFocus();
+    });
   }, true);
 }
 async function toggleAll() {
@@ -508,7 +755,11 @@ async function editRuleOption(rule: Rule, edit: SelectOptionEdit) {
       environmentId:
         rule.environmentId || state.value.config.activeEnvironmentId,
     });
-    flash(edit.field === "alias" ? "别名已保存" : "候选值已保存");
+    flash(
+      edit.nextValue === edit.value && edit.nextAlias !== edit.previousAlias
+        ? "别名已保存"
+        : "候选值已保存",
+    );
   } finally {
     busy.value = false;
     inlineSaving.value = "";
@@ -517,11 +768,26 @@ async function editRuleOption(rule: Rule, edit: SelectOptionEdit) {
 async function toggleRule(rule: Rule) {
   await run(async () => {
     state.value = await request("TOGGLE_RULE", rule.id);
+    void loadMatchedRules();
+  });
+}
+async function requestDelete(id: string) {
+  if (confirmDelete.value === id) {
+    confirmDelete.value = "";
+    return;
+  }
+  confirmDelete.value = id;
+  await nextTick();
+  const box = document.querySelector<HTMLElement>(".delete-confirm");
+  box?.scrollIntoView({ block: "nearest" });
+  box?.querySelector<HTMLButtonElement>(".delete-cancel")?.focus({
+    preventScroll: true,
   });
 }
 async function deleteRule(rule: Rule) {
   await run(async () => {
     state.value = await request("DELETE_RULE", rule.id);
+    void loadMatchedRules();
     confirmDelete.value = "";
     flash("规则已删除");
   });
@@ -539,10 +805,11 @@ async function deleteCookie(cookie: chrome.cookies.Cookie) {
 async function refresh() {
   await run(async () => {
     if (tab.value === "site") {
-      await loadCookies();
+      await Promise.all([loadCookies(), loadSnapshotsCount()]);
       flash("已重新读取网站 Cookie");
     } else {
       state.value = await request("SYNC");
+      void loadMatchedRules();
       flash("规则已重新应用");
     }
   });
@@ -566,15 +833,36 @@ function tabKeydown(e: KeyboardEvent, index: number) {
 }
 function keydown(e: KeyboardEvent) {
   if (e.key === "Escape") {
+    if (
+      editor.value === "environments" &&
+      envManagerRef.value?.handleEscape()
+    )
+      return;
+    if (
+      editor.value === "transfer" &&
+      transferPanelRef.value?.handleEscape()
+    )
+      return;
+    if (
+      editor.value === "cookie-copy" &&
+      cookieCopyRef.value?.handleEscape()
+    )
+      return;
+    if (
+      editor.value === "cookie-snapshots" &&
+      cookieSnapshotsRef.value?.handleEscape()
+    )
+      return;
     closeEditor();
     confirmDelete.value = "";
   }
   if (e.key === "Tab" && editor.value) {
+    if (document.querySelector(".select-popover")) return;
     const nodes = [
       ...document.querySelectorAll<HTMLElement>(
         ".editor button:not([disabled]), .editor input:not([disabled]):not([type=file]), .editor textarea:not([disabled])",
       ),
-    ];
+    ].filter((el) => !el.closest("[inert]"));
     const first = nodes[0];
     const last = nodes.at(-1);
     if (e.shiftKey && document.activeElement === first) {
@@ -603,6 +891,8 @@ onMounted(() => {
 onUnmounted(() => {
   clearTimeout(noticeTimer);
   clearTimeout(changeTimer);
+  clearTimeout(savedTimer);
+  clearTimeout(copyCookieTimer);
   document.removeEventListener("keydown", keydown);
   if (!isPreview) chrome.cookies.onChanged.removeListener(cookieChanged);
 });
@@ -627,7 +917,10 @@ onUnmounted(() => {
             }}</span>
           </section>
         </div>
-        <div class="environment-controls">
+        <div
+          class="environment-controls"
+          :class="{ 'is-site-scoped': tab === 'site' }"
+        >
           <UiSelect
             class="environment-picker"
             :model-value="state.config.activeEnvironmentId"
@@ -650,6 +943,7 @@ onUnmounted(() => {
         </div>
         <button
           class="master-control"
+          :class="{ 'is-site-scoped': tab === 'site' }"
           :disabled="busy || loading"
           :aria-pressed="state.config.enabled"
           aria-label="请求注入总开关"
@@ -660,7 +954,10 @@ onUnmounted(() => {
           "
           @click="toggleAll"
         >
-          <span v-if="!state.config.enabled" class="paused-label">已暂停</span
+          <span
+            class="master-label"
+            :class="{ paused: !state.config.enabled }"
+            >{{ state.config.enabled ? "注入中" : "已暂停" }}</span
           ><span class="switch" :class="{ on: state.config.enabled }"
             ><span
           /></span>
@@ -777,6 +1074,27 @@ onUnmounted(() => {
           <p v-if="tab === 'site'" class="section-note">
             <Info :size="15" />浏览器 Cookie 不随环境切换，也不受注入开关影响。
           </p>
+          <div v-if="tab === 'site' && context" class="site-tools-bar">
+            <button
+              type="button"
+              class="site-tool-btn open-cookie-copy"
+              :disabled="busy || cookieLoading"
+              @click="openCookieCopy"
+            >
+              <Copy :size="13" />跨站复制登录态
+            </button>
+            <button
+              type="button"
+              class="site-tool-btn open-cookie-snapshots"
+              :disabled="busy || cookieLoading"
+              @click="openCookieSnapshots"
+            >
+              <Camera :size="13" />账号快照
+              <span v-if="snapshotsCount" class="site-tool-count">{{
+                snapshotsCount
+              }}</span>
+            </button>
+          </div>
           <div v-if="loading" class="empty-state" role="status">
             <RefreshCw class="spinning" :size="24" />
             <p>正在读取配置</p>
@@ -804,12 +1122,45 @@ onUnmounted(() => {
                         : "为发出的请求替换或追加 Cookie。"
                 }}
               </p>
+              <div class="empty-actions">
+                <button
+                  v-if="query"
+                  type="button"
+                  class="secondary-button compact"
+                  @click="query = ''"
+                >
+                  清空搜索
+                </button>
+                <button
+                  v-else-if="scopeFilter === 'current'"
+                  type="button"
+                  class="secondary-button compact"
+                  @click="scopeFilter = 'all'"
+                >
+                  查看全部规则
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="primary-button compact"
+                  :disabled="busy"
+                  @click="openRule()"
+                >
+                  <Plus :size="15" />{{
+                    tab === "header" ? "添加第一条规则" : "添加 Cookie 规则"
+                  }}
+                </button>
+              </div>
             </div>
             <article
               v-for="rule in filteredRules"
               :key="rule.id"
+              :data-item-id="rule.id"
               class="rule-row request-rule-row"
-              :class="{ disabled: !rule.enabled || !state.config.enabled }"
+              :class="{
+                disabled: !rule.enabled || !state.config.enabled,
+                'is-just-saved': recentlySavedId === rule.id,
+              }"
             >
               <button
                 class="row-toggle"
@@ -831,21 +1182,35 @@ onUnmounted(() => {
                   <span class="rule-name"
                     >{{ rule.key
                     }}<span
-                      v-if="rule.kind === 'cookie'"
+                      v-if="rule.kind === 'cookie' || rule.operation !== 'set'"
                       class="operation-label"
+                      :class="{ 'is-remove': rule.operation === 'remove' }"
                       >{{
-                        rule.operation === "set" ? "替换整段" : "追加"
+                        rule.operation === "remove"
+                          ? "移除"
+                          : rule.operation === "append"
+                            ? "追加"
+                            : "替换整段"
                       }}</span
                     ></span
                   >
-                  <span v-if="rule.kind !== 'header'" class="rule-value">{{
+                  <span
+                    v-if="rule.operation === 'remove'"
+                    class="rule-value is-remove"
+                    >{{
+                      rule.kind === "cookie"
+                        ? "请求时移除 Cookie 头"
+                        : "请求时移除此请求头"
+                    }}</span
+                  >
+                  <span v-else-if="rule.kind !== 'header'" class="rule-value">{{
                     isSensitive(rule) && !revealed.has(rule.id)
                       ? "••••••••••••••••••••"
                       : rule.value || "（空值）"
                   }}</span>
                 </button>
                 <UiSelect
-                  v-if="rule.kind === 'header'"
+                  v-if="rule.kind === 'header' && rule.operation !== 'remove'"
                   class="rule-value-picker"
                   searchable
                   :columns="{ label: '值', description: '别名' }"
@@ -858,6 +1223,9 @@ onUnmounted(() => {
                   :value-edit-disabled="
                     isSensitive(rule) && !revealed.has(rule.id)
                   "
+                  :sensitive="isSensitive(rule)"
+                  :revealed="revealed.has(rule.id)"
+                  :toggle-reveal="() => toggleReveal(rule.id)"
                   :save-option="(edit) => editRuleOption(rule, edit)"
                   :remove-option="(value) => removeRuleOption(rule, value)"
                   @update:model-value="changeRuleValue(rule, $event)"
@@ -877,6 +1245,16 @@ onUnmounted(() => {
                     "
                     class="matched-label"
                     >当前匹配</span
+                  ><span
+                    v-if="
+                      state.config.enabled &&
+                      rule.enabled &&
+                      !state.syncError &&
+                      matchedHits[rule.id]?.count
+                    "
+                    class="hit-label"
+                    :title="formatHitTime(matchedHits[rule.id]!)"
+                    >已命中 {{ matchedHits[rule.id]!.count }} 次</span
                   ></span
                 >
               </div>
@@ -889,7 +1267,14 @@ onUnmounted(() => {
                 >
                   <Pencil :size="15" /></button
                 ><button
-                  v-if="isSensitive(rule)"
+                  class="icon-button"
+                  :aria-label="`复制规则 ${rule.key}`"
+                  title="复制规则"
+                  @click="openRule(rule, { duplicate: true })"
+                >
+                  <Copy :size="15" /></button
+                ><button
+                  v-if="isSensitive(rule) && rule.operation !== 'remove'"
                   class="icon-button"
                   :aria-label="`${revealed.has(rule.id) ? '隐藏' : '显示'} ${rule.key} 的值`"
                   @click="toggleReveal(rule.id)"
@@ -901,17 +1286,15 @@ onUnmounted(() => {
                 ><button
                   class="icon-button delete-icon"
                   :aria-label="`删除 ${rule.key}`"
-                  @click="
-                    confirmDelete = confirmDelete === rule.id ? '' : rule.id
-                  "
+                  @click="requestDelete(rule.id)"
                 >
                   <Trash2 :size="15" />
                 </button>
               </div>
               <div v-if="confirmDelete === rule.id" class="delete-confirm">
-                <span>删除这条规则？</span
+                <span>删除规则「{{ rule.key }}」？</span
                 ><button
-                  class="text-button"
+                  class="text-button delete-cancel"
                   :disabled="busy"
                   @click="confirmDelete = ''"
                 >
@@ -947,45 +1330,103 @@ onUnmounted(() => {
                       : "可以手动写入需要的 Cookie。"
                 }}
               </p>
+              <div v-if="context" class="empty-actions">
+                <button
+                  v-if="query"
+                  type="button"
+                  class="secondary-button compact"
+                  @click="query = ''"
+                >
+                  清空搜索
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="primary-button compact"
+                  :disabled="busy"
+                  @click="openCookie()"
+                >
+                  <Plus :size="15" />写入 Cookie
+                </button>
+              </div>
             </div>
             <article
               v-for="cookie in filteredCookies"
               :key="siteCookieId(cookie)"
+              :data-item-id="siteCookieId(cookie)"
               class="rule-row site-cookie-row"
+              :class="{
+                'is-just-saved': recentlySavedId === siteCookieId(cookie),
+              }"
             >
               <span class="cookie-row-symbol"
                 ><Cookie :size="18" :stroke-width="1.5"
               /></span>
-              <button
-                class="rule-content"
-                :aria-label="`编辑 Cookie ${cookie.name}`"
-                @click="openCookie(cookie)"
-              >
+              <div class="rule-content">
                 <span class="cookie-heading">
                   <span class="rule-name cookie-name" :title="cookie.name">{{
                     cookie.name
                   }}</span>
-                  <LockKeyhole
+                  <span
                     v-if="cookie.httpOnly"
-                    :size="12"
-                    aria-label="HttpOnly"
-                  />
+                    class="cookie-flag"
+                    title="仅服务端可读（HttpOnly）"
+                    >HttpOnly</span
+                  >
+                  <span
+                    v-if="cookie.secure"
+                    class="cookie-flag"
+                    title="仅 HTTPS 传输（Secure）"
+                    >Secure</span
+                  >
                   <span class="cookie-flag"
                     >{{ cookie.session ? "会话" : "持久"
                     }}{{ cookie.partitionKey ? " · 分区" : "" }}</span
                   >
                 </span>
-                <span class="rule-value">{{
-                  revealed.has(siteCookieId(cookie))
-                    ? cookie.value || "（空值）"
-                    : "••••••••••••••••"
-                }}</span
-                ><span class="rule-scope"
+                <div class="cookie-value-line">
+                  <span class="rule-value">{{
+                    revealed.has(siteCookieId(cookie))
+                      ? cookie.value || "（空值）"
+                      : "••••••••••••••••"
+                  }}</span>
+                  <button
+                    type="button"
+                    class="inline-mini-btn"
+                    :aria-label="`${revealed.has(siteCookieId(cookie)) ? '隐藏' : '显示'} Cookie ${cookie.name} 的值`"
+                    :title="
+                      revealed.has(siteCookieId(cookie)) ? '隐藏值' : '显示值'
+                    "
+                    @click="toggleReveal(siteCookieId(cookie))"
+                  >
+                    <EyeOff
+                      v-if="revealed.has(siteCookieId(cookie))"
+                      :size="14"
+                    /><Eye v-else :size="14" />
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-mini-btn"
+                    :aria-label="`复制 Cookie ${cookie.name} 的值`"
+                    :title="
+                      copiedCookieId === siteCookieId(cookie)
+                        ? '已复制'
+                        : '复制值'
+                    "
+                    @click="copyCookieValue(cookie)"
+                  >
+                    <Check
+                      v-if="copiedCookieId === siteCookieId(cookie)"
+                      :size="14"
+                    /><Copy v-else :size="14" />
+                  </button>
+                </div>
+                <span class="rule-scope"
                   ><span :title="`${cookie.domain}${cookie.path}`"
                     >{{ cookie.domain }}{{ cookie.path }}</span
                   ></span
                 >
-              </button>
+              </div>
               <div class="row-actions">
                 <button
                   class="icon-button"
@@ -995,23 +1436,9 @@ onUnmounted(() => {
                 >
                   <Pencil :size="15" /></button
                 ><button
-                  class="icon-button"
-                  :aria-label="`${revealed.has(siteCookieId(cookie)) ? '隐藏' : '显示'} Cookie ${cookie.name} 的值`"
-                  @click="toggleReveal(siteCookieId(cookie))"
-                >
-                  <EyeOff
-                    v-if="revealed.has(siteCookieId(cookie))"
-                    :size="16"
-                  /><Eye v-else :size="16" /></button
-                ><button
                   class="icon-button delete-icon"
                   :aria-label="`删除 Cookie ${cookie.name}`"
-                  @click="
-                    confirmDelete =
-                      confirmDelete === siteCookieId(cookie)
-                        ? ''
-                        : siteCookieId(cookie)
-                  "
+                  @click="requestDelete(siteCookieId(cookie))"
                 >
                   <Trash2 :size="15" />
                 </button>
@@ -1020,9 +1447,9 @@ onUnmounted(() => {
                 v-if="confirmDelete === siteCookieId(cookie)"
                 class="delete-confirm"
               >
-                <span>从浏览器删除？</span
+                <span>从浏览器删除「{{ cookie.name }}」？</span
                 ><button
-                  class="text-button"
+                  class="text-button delete-cancel"
                   :disabled="busy"
                   @click="confirmDelete = ''"
                 >
@@ -1041,7 +1468,13 @@ onUnmounted(() => {
       </div>
     </div>
     <Transition name="toast"
-      ><div v-if="notice" class="toast" role="status">
+      ><div
+        v-if="notice"
+        class="toast"
+        role="status"
+        @mouseenter="pauseNotice"
+        @mouseleave="resumeNotice"
+      >
         <Check :size="17" />{{ notice }}
       </div></Transition
     >
@@ -1068,22 +1501,19 @@ onUnmounted(() => {
                 ? `${transferMode === "import" ? "批量导入" : "导出"}${transferTarget === "header" ? " Header" : transferTarget === "cookie" ? "请求 Cookie" : "网站 Cookie"}`
                 : editor === "environments"
                   ? "管理环境"
-                  : editor === "rule"
-                    ? `${form.id ? "编辑" : "添加"}${form.kind === "header" ? " Header" : "请求 Cookie"}`
-                    : `${cookieForm.original ? "编辑" : "写入"}网站 Cookie`
+                  : editor === "cookie-copy"
+                    ? "跨站复制登录态"
+                    : editor === "cookie-snapshots"
+                      ? "账号 Cookie 快照"
+                      : editor === "rule"
+                        ? `${form.id ? "编辑" : duplicateMode ? "复制" : "添加"}${form.kind === "header" ? " Header" : "请求 Cookie"}`
+                        : `${cookieForm.original ? "编辑" : "写入"}网站 Cookie`
             }}
           </h2>
-          <button
-            class="icon-button"
-            :disabled="busy"
-            aria-label="关闭编辑"
-            @click="closeEditor"
-          >
-            <X :size="18" />
-          </button>
         </header>
         <TransferPanel
           v-if="editor === 'transfer'"
+          ref="transferPanelRef"
           :target="transferTarget"
           :mode="transferMode"
           :config="state.config"
@@ -1096,9 +1526,28 @@ onUnmounted(() => {
         />
         <EnvironmentManager
           v-else-if="editor === 'environments'"
+          ref="envManagerRef"
           :config="state.config"
           :busy="busy"
           :on-change="changeEnvironment"
+          :on-import-bundle="importEnvironmentBundle"
+        />
+        <CookieCopyPanel
+          v-else-if="editor === 'cookie-copy'"
+          ref="cookieCopyRef"
+          :context="context"
+          @cookies="cookies = $event"
+          @busy="busy = $event"
+          @done="transferDone"
+        />
+        <CookieSnapshotsPanel
+          v-else-if="editor === 'cookie-snapshots'"
+          ref="cookieSnapshotsRef"
+          :context="context"
+          :cookie-count="cookies.length"
+          @cookies="cookies = $event"
+          @snapshots-count="snapshotsCount = $event"
+          @busy="busy = $event"
         />
         <form
           v-else
@@ -1120,7 +1569,85 @@ onUnmounted(() => {
                 required
               />
             </div>
-            <div v-if="form.kind === 'header'" class="field header-values">
+            <div v-if="form.kind === 'header'" class="field">
+              <label for="header-operation">操作方式</label>
+              <UiSelect
+                id="header-operation"
+                :model-value="form.operation"
+                label="操作方式"
+                :disabled="busy"
+                :options="[
+                  { value: 'set', label: '设置 / 覆盖请求头' },
+                  {
+                    value: 'append',
+                    label:
+                      form.key.trim() && !canAppendHeader(form.key)
+                        ? '追加到已有请求头末尾（仅标准多值头）'
+                        : '追加到已有请求头末尾',
+                    disabled:
+                      !!form.key.trim() &&
+                      !canAppendHeader(form.key) &&
+                      form.operation !== 'append',
+                  },
+                  { value: 'remove', label: '移除此请求头' },
+                ]"
+                @update:model-value="
+                  form.operation = $event as RuleOperation
+                "
+              />
+              <p
+                v-if="
+                  form.operation === 'append' &&
+                  form.key.trim() &&
+                  !canAppendHeader(form.key)
+                "
+                class="field-help is-warning"
+              >
+                当前 Header 不支持追加（Chrome 仅支持
+                Accept、Cache-Control、X-Forwarded-For 等标准多值头），请改用「设置 /
+                覆盖」。
+              </p>
+              <p v-else-if="form.operation === 'append'" class="field-help">
+                Chrome 仅支持对标准多值请求头（如
+                Accept、Cache-Control、X-Forwarded-For）追加，自定义 Header
+                请使用「设置 / 覆盖」。
+              </p>
+            </div>
+            <div v-else class="field">
+              <label for="operation">注入方式</label
+              ><UiSelect
+                id="operation"
+                :model-value="form.operation"
+                label="注入方式"
+                :disabled="busy"
+                :options="[
+                  { value: 'set', label: '替换整段 Cookie 头' },
+                  { value: 'append', label: '追加到已有 Cookie 头' },
+                  { value: 'remove', label: '移除 Cookie 请求头' },
+                ]"
+                @update:model-value="
+                  form.operation = $event as Rule['operation']
+                "
+              />
+              <p class="field-help">
+                {{
+                  form.operation === "remove"
+                    ? "匹配请求的 Cookie 请求头将被删除（不更改网站已存 Cookie）。"
+                    : form.operation === "set"
+                      ? "匹配请求原有的 Cookie 头将被完整替换。"
+                      : "保留原内容并追加；同名 Cookie 不会自动去重。"
+                }}
+              </p>
+            </div>
+            <p v-if="form.operation === 'remove'" class="info-box">
+              <Info :size="16" />匹配请求发出时将移除
+              {{
+                form.kind === "cookie"
+                  ? "Cookie 请求头"
+                  : form.key.trim() || "此请求头"
+              }}，无需填写值。
+            </p>
+            <div v-else-if="form.kind === 'header'" class="field header-values">
               <div class="values-heading">
                 <label for="rule-value"
                   >Header 值<span class="optional">允许空值</span></label
@@ -1148,27 +1675,28 @@ onUnmounted(() => {
                       name="active-header-value"
                       :value="index"
                       :disabled="busy"
-                    />{{
-                      selectedValueIndex === index
-                        ? "当前使用"
-                        : `候选值 ${index + 1}`
-                    }}</label
+                    />候选值 {{ index + 1
+                    }}<span
+                      v-if="selectedValueIndex === index"
+                      class="value-current-tag"
+                      >当前使用</span
+                    ></label
                   >
                   <button
                     type="button"
-                    class="icon-button"
+                    class="icon-button delete-icon"
                     :aria-label="`删除候选值 ${index + 1}`"
                     :disabled="busy"
                     @click="removeValue(index)"
                   >
-                    <X :size="15" />
+                    <Trash2 :size="15" />
                   </button>
                 </div>
                 <textarea
                   :id="index === 0 ? 'rule-value' : `rule-value-${index}`"
                   v-model="valueDrafts[index]"
                   :aria-label="`Header 值 ${index + 1}`"
-                  :rows="valueDrafts.length > 1 ? 2 : 3"
+                  :rows="valueDrafts.length > 1 ? 1 : 3"
                   placeholder="输入需要注入的值"
                   spellcheck="false"
                   :disabled="busy"
@@ -1205,29 +1733,6 @@ onUnmounted(() => {
                 placeholder="tenant=shanghai; debug_mode=1"
                 spellcheck="false"
               />
-            </div>
-            <div v-if="form.kind === 'cookie'" class="field">
-              <label for="operation">注入方式</label
-              ><UiSelect
-                id="operation"
-                :model-value="form.operation"
-                label="注入方式"
-                :disabled="busy"
-                :options="[
-                  { value: 'set', label: '替换整段 Cookie 头' },
-                  { value: 'append', label: '追加到已有 Cookie 头' },
-                ]"
-                @update:model-value="
-                  form.operation = $event as Rule['operation']
-                "
-              />
-              <p class="field-help">
-                {{
-                  form.operation === "set"
-                    ? "匹配请求原有的 Cookie 头将被完整替换。"
-                    : "保留原内容并追加；同名 Cookie 不会自动去重。"
-                }}
-              </p>
             </div>
             <div class="field">
               <label for="rule-scope">生效范围</label
@@ -1271,6 +1776,61 @@ onUnmounted(() => {
               <Info :size="16" />此配置作用于所有 HTTP / HTTPS
               网站，请确认值适合通用注入。
             </p>
+            <button
+              class="advanced-toggle"
+              type="button"
+              :aria-expanded="ruleAdvanced"
+              @click="ruleAdvanced = !ruleAdvanced"
+            >
+              高级匹配条件（路径 / 请求类型）<ChevronDown
+                :size="16"
+                :class="{ rotated: ruleAdvanced }"
+              />
+            </button>
+            <div
+              class="advanced-collapse"
+              :class="{ 'is-open': ruleAdvanced }"
+              :inert="!ruleAdvanced ? true : undefined"
+            >
+              <div class="advanced-fields">
+                <div class="field">
+                  <label for="rule-path-prefix"
+                    >路径前缀<span class="optional">选填</span></label
+                  >
+                  <input
+                    id="rule-path-prefix"
+                    v-model="form.pathPrefix"
+                    :disabled="busy || form.scope === 'regex'"
+                    placeholder="/api/v1"
+                    autocomplete="off"
+                  />
+                  <p class="field-help">
+                    {{
+                      form.scope === "regex"
+                        ? "旧版正则模式暂不支持单独设置路径前缀。"
+                        : "按目录边界匹配，例如 /api 匹配 /api/users，不匹配 /apiv2。"
+                    }}
+                  </p>
+                </div>
+                <div class="field">
+                  <label for="rule-resource-scope">请求类型</label>
+                  <UiSelect
+                    id="rule-resource-scope"
+                    :model-value="form.resourceScope || 'all'"
+                    label="请求类型"
+                    :disabled="busy"
+                    :options="[
+                      { value: 'all', label: '全部请求' },
+                      { value: 'api', label: '仅接口请求（XHR / Fetch）' },
+                      { value: 'document', label: '仅页面文档（Frame）' },
+                    ]"
+                    @update:model-value="
+                      form.resourceScope = $event as ResourceScope
+                    "
+                  />
+                </div>
+              </div>
+            </div>
             <label class="checkbox-label field-enable"
               ><input
                 v-model="form.enabled"
@@ -1318,14 +1878,19 @@ onUnmounted(() => {
                 :class="{ rotated: advanced }"
               />
             </button>
-            <div v-show="advanced" class="advanced-fields">
+            <div
+              class="advanced-collapse"
+              :class="{ 'is-open': advanced }"
+              :inert="!advanced ? true : undefined"
+            >
+              <div class="advanced-fields">
               <div class="field">
                 <label for="cookie-domain">Domain</label
                 ><input
                   id="cookie-domain"
                   v-model="cookieForm.domain"
                   :disabled="!!cookieForm.original"
-                  required
+                  :required="advanced"
                 /><label class="checkbox-label"
                   ><input
                     v-model="cookieForm.hostOnly"
@@ -1340,7 +1905,7 @@ onUnmounted(() => {
                   id="cookie-path"
                   v-model="cookieForm.path"
                   :disabled="!!cookieForm.original"
-                  required
+                  :required="advanced"
                 />
               </div>
               <div class="checkbox-row">
@@ -1384,14 +1949,37 @@ onUnmounted(() => {
               <p v-if="cookieForm.original?.partitionKey" class="field-help">
                 保留原有的分区信息。
               </p>
+              </div>
             </div>
           </template>
+        </form>
+        <div
+          v-if="
+            (editor === 'rule' || editor === 'site') &&
+            (editorError || (editor === 'rule' && duplicateRuleConflict))
+          "
+          class="editor-feedback"
+        >
           <p v-if="editorError" class="editor-error" role="alert">
             <Info :size="16" />{{ editorError }}
           </p>
-        </form>
+          <p v-else class="editor-conflict-note" role="status">
+            <Info :size="16" />相同范围已有「{{
+              form.kind === "cookie" ? "Cookie" : form.key.trim()
+            }}」，请修改{{
+              form.kind === "cookie"
+                ? "生效域名、路径前缀或请求类型"
+                : "名称、生效域名、路径前缀或请求类型"
+            }}后再保存。
+          </p>
+        </div>
         <footer
-          v-if="editor !== 'environments' && editor !== 'transfer'"
+          v-if="
+            editor !== 'environments' &&
+            editor !== 'transfer' &&
+            editor !== 'cookie-copy' &&
+            editor !== 'cookie-snapshots'
+          "
           class="editor-footer"
         >
           <button
@@ -1405,7 +1993,7 @@ onUnmounted(() => {
             class="primary-button save-button"
             type="submit"
             form="config-form"
-            :disabled="busy"
+            :disabled="busy || (editor === 'rule' && duplicateRuleConflict)"
           >
             <RefreshCw v-if="busy" class="spinning" :size="15" /><Check
               v-else

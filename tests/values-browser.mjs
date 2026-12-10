@@ -147,6 +147,14 @@ try {
   // Keep the popup rendering while the fixture remains the active website tab.
   await cdp("Emulation.setFocusEmulationEnabled", { enabled: true }, popup);
   await cdp(
+    "Page.addScriptToEvaluateOnNewDocument",
+    {
+      source:
+        "window.__roErrors = []; window.addEventListener('error', (e) => { if (/ResizeObserver/i.test(e.message || '')) window.__roErrors.push(e.message); });",
+    },
+    popup,
+  );
+  await cdp(
     "Page.navigate",
     { url: `chrome-extension://${extensionId}/popup.html` },
     popup,
@@ -910,7 +918,7 @@ try {
     "value menu stays inside short viewport and editor save footer remains visible",
   );
 
-  await click('[aria-label="关闭编辑"]');
+  await click('[aria-label="返回列表"]');
   await until(
     () => evaluate(popup, '!document.querySelector(".editor")'),
     "close short editor",
@@ -929,14 +937,12 @@ try {
   });
   await reloadPopup();
   async function editCell(index, field) {
-    await click(
-      `.select-option:nth-child(${index}) .select-cell-edit[data-option-action="${field}"]`,
-    );
+    await click(`.select-option:nth-child(${index}) .select-edit`);
     await until(
       () =>
         evaluate(
           popup,
-          `!!document.querySelector('input[aria-label="${field === "value" ? "编辑候选值" : "编辑别名"}"]')`,
+          `!!document.querySelector('input[aria-label="编辑候选值"]') && !!document.querySelector('input[aria-label="编辑别名"]')`,
         ),
       "inline editor",
     );
@@ -944,6 +950,12 @@ try {
       await evaluate(popup, "!!document.querySelector('.editor')"),
       false,
     );
+    if (field === "alias") {
+      await evaluate(
+        popup,
+        `document.querySelector('input[aria-label="编辑别名"]').focus()`,
+      );
+    }
   }
   async function inlineSaved() {
     await until(
@@ -1020,7 +1032,7 @@ try {
   );
 
   await editCell(2, "alias");
-  await fill(".select-inline-input", "灰度环境");
+  await fill(".select-inline-input.inline-alias", "灰度环境");
   await snapshot("inline-alias-edit");
   await key("Enter");
   await inlineSaved();
@@ -1029,6 +1041,24 @@ try {
     ["测试", "灰度环境", "生产"],
   );
   await snapshot("inline-alias-saved");
+  await editCell(3, "value");
+  await fill(".select-inline-input.inline-value", "232");
+  await fill(".select-inline-input.inline-alias", "新生产");
+  await click(".select-inline-save");
+  await inlineSaved();
+  assert.deepEqual(
+    (await message("STATE")).config.rules.find((r) => r.id === id).values,
+    ["898", "832", "232"],
+  );
+  assert.deepEqual(
+    (await message("STATE")).config.rules.find((r) => r.id === id).valueAliases,
+    ["测试", "灰度环境", "新生产"],
+  );
+  await editCell(3, "value");
+  await fill(".select-inline-input.inline-value", "231");
+  await fill(".select-inline-input.inline-alias", "生产");
+  await click(".select-inline-save");
+  await inlineSaved();
   await key("Escape");
   await reloadPopup();
   await menu(".rule-value-picker button");
@@ -1088,7 +1118,7 @@ try {
   );
 
   await editCell(2, "alias");
-  await fill(".select-inline-input", "不保存");
+  await fill(".select-inline-input.inline-alias", "不保存");
   await key("Escape");
   await until(
     () => evaluate(popup, '!document.querySelector(".select-inline-input")'),
@@ -1104,7 +1134,7 @@ try {
     "灰度环境",
   );
   await editCell(2, "alias");
-  await fill(".select-inline-input", "我的备注");
+  await fill(".select-inline-input.inline-alias", "我的备注");
   const concurrent = (await message("STATE")).config.rules.find(
     (r) => r.id === id,
   );
@@ -1125,7 +1155,7 @@ try {
   assert.equal(
     await evaluate(
       popup,
-      "document.querySelector('.select-inline-input').value",
+      "document.querySelector('.select-inline-input.inline-alias').value",
     ),
     "我的备注",
   );
@@ -1312,6 +1342,11 @@ try {
   );
   assert.equal((await echo())["pversion-id"], "898");
   await key("Escape");
+  assert.deepEqual(
+    await evaluate(popup, "window.__roErrors || []"),
+    [],
+    "no ResizeObserver loop errors should occur during candidate interactions",
+  );
   passed(
     "stale candidate deletion cannot change current state and both UI and background protect the last value",
   );

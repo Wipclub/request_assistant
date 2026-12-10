@@ -11,6 +11,8 @@ import {
 import {
   Check,
   ChevronDown,
+  Eye,
+  EyeOff,
   Pencil,
   Plus,
   Search,
@@ -30,8 +32,9 @@ export interface SelectOptionAdd {
 }
 export interface SelectOptionEdit {
   value: string;
-  field: "value" | "alias";
-  text: string;
+  field: "both";
+  nextValue: string;
+  nextAlias: string;
   previousAlias: string;
 }
 const props = defineProps<{
@@ -47,6 +50,9 @@ const props = defineProps<{
   addOption?: (value: SelectOptionAdd) => Promise<void>;
   saveOption?: (edit: SelectOptionEdit) => Promise<void>;
   valueEditDisabled?: boolean;
+  sensitive?: boolean;
+  revealed?: boolean;
+  toggleReveal?: () => void;
   removeOption?: (value: string) => Promise<void>;
 }>();
 const emit = defineEmits<{
@@ -62,11 +68,12 @@ const searchInput = ref<HTMLInputElement>();
 const open = ref(false);
 const active = ref(-1);
 const query = ref("");
-const editInput = ref<HTMLInputElement>();
+const editValueInput = ref<HTMLInputElement>();
+const editAliasInput = ref<HTMLInputElement>();
 const editing = ref<{
   option: SelectOption;
-  field: "value" | "alias";
-  text: string;
+  valueText: string;
+  aliasText: string;
   error: string;
 } | null>(null);
 const saving = ref(false);
@@ -75,7 +82,12 @@ const adding = ref<{ value: string; alias: string; error: string } | null>(
 );
 const addInput = ref<HTMLInputElement>();
 const removing = ref<{ option: SelectOption; error: string } | null>(null);
-const removeConfirm = ref<HTMLButtonElement>();
+const removeCancel = ref<HTMLButtonElement>();
+const removeFallbackOption = computed(() => {
+  if (!removing.value || removing.value.option.value !== props.modelValue)
+    return undefined;
+  return props.options.find((o) => o.value !== removing.value!.option.value);
+});
 const visibleOptions = computed(() => {
   const text = query.value.trim().toLowerCase();
   return props.options.filter(
@@ -97,12 +109,30 @@ const selected = computed(() =>
 const activeId = computed(() =>
   open.value && active.value >= 0 ? `${listId}-${active.value}` : undefined,
 );
+const placement = ref<"bottom" | "top">("bottom");
 let placementFrame = 0;
+let resizeFrame = 0;
+let placementObserver: ResizeObserver | null = null;
+let settleDeadline = 0;
+let stableFrames = 0;
+let lastTriggerRect = { top: 0, left: 0, width: 0, height: 0 };
 let search = "",
   searchTimer: ReturnType<typeof setTimeout>;
+function schedulePlace() {
+  if (resizeFrame) return;
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = 0;
+    place();
+  });
+}
 function close(restore = false) {
   if (saving.value) return;
   cancelAnimationFrame(placementFrame);
+  placementFrame = 0;
+  cancelAnimationFrame(resizeFrame);
+  resizeFrame = 0;
+  placementObserver?.disconnect();
+  placementObserver = null;
   open.value = false;
   editing.value = null;
   adding.value = null;
@@ -110,8 +140,29 @@ function close(restore = false) {
   if (restore) trigger.value?.focus({ preventScroll: true });
 }
 function followAnimatedTrigger() {
-  if (!open.value) return;
+  if (!open.value || !trigger.value) return;
   place();
+  const r = trigger.value.getBoundingClientRect();
+  const now = performance.now();
+  const same =
+    Math.abs(r.top - lastTriggerRect.top) < 0.5 &&
+    Math.abs(r.left - lastTriggerRect.left) < 0.5 &&
+    Math.abs(r.width - lastTriggerRect.width) < 0.5 &&
+    Math.abs(r.height - lastTriggerRect.height) < 0.5;
+  lastTriggerRect = {
+    top: r.top,
+    left: r.left,
+    width: r.width,
+    height: r.height,
+  };
+  stableFrames = same ? stableFrames + 1 : 0;
+  if (
+    (now >= settleDeadline && stableFrames >= 2) ||
+    now >= settleDeadline + 120
+  ) {
+    placementFrame = 0;
+    return;
+  }
   placementFrame = requestAnimationFrame(followAnimatedTrigger);
 }
 function place() {
@@ -136,9 +187,10 @@ function place() {
   const below = innerHeight - r.bottom - 14,
     above = r.top - 14;
   const down = below >= desired || below >= above;
+  placement.value = down ? "bottom" : "top";
   const height = Math.max(48, Math.min(desired, down ? below : above));
   const next = {
-    top: `${down ? r.bottom + 6 : Math.max(8, r.top - height - 6)}px`,
+    top: `${down ? r.bottom + 4 : Math.max(8, r.top - height - 4)}px`,
     left: `${Math.max(8, Math.min(r.left, viewportWidth - width - 8))}px`,
     width: `${width}px`,
     maxHeight: `${height}px`,
@@ -167,8 +219,21 @@ async function show(initialQuery = "") {
   resetActive();
   open.value = true;
   await nextTick();
+  if (props.disabled || !open.value || !trigger.value) return;
+  cancelAnimationFrame(placementFrame);
+  cancelAnimationFrame(resizeFrame);
+  resizeFrame = 0;
+  placementObserver?.disconnect();
+  settleDeadline = performance.now() + 380;
+  stableFrames = 0;
+  lastTriggerRect = { top: 0, left: 0, width: 0, height: 0 };
   place();
   placementFrame = requestAnimationFrame(followAnimatedTrigger);
+  if (typeof ResizeObserver !== "undefined") {
+    placementObserver = new ResizeObserver(() => schedulePlace());
+    if (trigger.value) placementObserver.observe(trigger.value);
+    if (menu.value) placementObserver.observe(menu.value);
+  }
   scrollActive();
   if (props.searchable) searchInput.value?.focus({ preventScroll: true });
 }
@@ -277,7 +342,7 @@ async function startRemove(option: SelectOption) {
   await nextTick();
   place();
   scrollActive();
-  removeConfirm.value?.focus({ preventScroll: true });
+  removeCancel.value?.focus({ preventScroll: true });
 }
 function cancelRemove() {
   if (saving.value) return;
@@ -307,42 +372,44 @@ async function saveRemove() {
     draft.error = error instanceof Error ? error.message : "删除失败，请重试";
     saving.value = false;
     await nextTick();
-    removeConfirm.value?.focus({ preventScroll: true });
+    removeCancel.value?.focus({ preventScroll: true });
   } finally {
     saving.value = false;
   }
 }
-async function startEdit(option: SelectOption, field: "value" | "alias") {
+async function startEdit(option: SelectOption) {
   if (
     !props.saveOption ||
     removing.value ||
     adding.value ||
     props.disabled ||
-    saving.value ||
-    (field === "value" && props.valueEditDisabled)
+    saving.value
   )
     return;
   editing.value = {
     option: { ...option },
-    field,
-    text:
-      field === "value"
-        ? option.value
-        : option.descriptionPlaceholder
-          ? ""
-          : option.description || "",
+    valueText: option.value,
+    aliasText: option.descriptionPlaceholder ? "" : option.description || "",
     error: "",
   };
   active.value = visibleOptions.value.findIndex(
     (o) => o.value === option.value,
   );
   await nextTick();
-  editInput.value?.focus({ preventScroll: true });
-  editInput.value?.select();
-  editInput.value?.scrollIntoView({ block: "nearest" });
+  const target = props.valueEditDisabled
+    ? editAliasInput.value
+    : editValueInput.value;
+  target?.focus({ preventScroll: true });
+  target?.select();
+  target?.scrollIntoView({ block: "nearest" });
 }
-function setEditInput(element: unknown) {
-  editInput.value = element instanceof HTMLInputElement ? element : undefined;
+function setEditValueInput(element: unknown) {
+  editValueInput.value =
+    element instanceof HTMLInputElement ? element : undefined;
+}
+function setEditAliasInput(element: unknown) {
+  editAliasInput.value =
+    element instanceof HTMLInputElement ? element : undefined;
 }
 function cancelEdit() {
   if (saving.value) return;
@@ -354,11 +421,15 @@ async function saveEdit() {
   if (!edit || !props.saveOption || saving.value) return;
   edit.error = "";
   saving.value = true;
+  const nextValue = props.valueEditDisabled
+    ? edit.option.value
+    : edit.valueText;
   try {
     await props.saveOption({
       value: edit.option.value,
-      field: edit.field,
-      text: edit.text,
+      field: "both",
+      nextValue,
+      nextAlias: edit.aliasText,
       previousAlias: edit.option.descriptionPlaceholder
         ? ""
         : edit.option.description || "",
@@ -367,15 +438,17 @@ async function saveEdit() {
     saving.value = false;
     await nextTick();
     active.value = visibleOptions.value.findIndex(
-      (o) =>
-        o.value === (edit.field === "value" ? edit.text : edit.option.value),
+      (o) => o.value === nextValue,
     );
     searchInput.value?.focus({ preventScroll: true });
   } catch (error) {
     edit.error = error instanceof Error ? error.message : "保存失败，请重试";
     saving.value = false;
     await nextTick();
-    editInput.value?.focus({ preventScroll: true });
+    const target = props.valueEditDisabled
+      ? editAliasInput.value
+      : editValueInput.value;
+    target?.focus({ preventScroll: true });
     menu.value
       ?.querySelector(".select-edit-error")
       ?.scrollIntoView({ block: "nearest" });
@@ -488,6 +561,10 @@ function keydown(event: KeyboardEvent) {
     close(true);
     return;
   }
+  if (
+    (event.target as HTMLElement | null)?.closest(".select-reveal-toggle")
+  )
+    return;
   if (inFooter) return;
   if (inSearch && ["Home", "End", " "].includes(event.key)) return;
   if (
@@ -574,6 +651,11 @@ onMounted(() => {
 });
 onUnmounted(() => {
   cancelAnimationFrame(placementFrame);
+  placementFrame = 0;
+  cancelAnimationFrame(resizeFrame);
+  resizeFrame = 0;
+  placementObserver?.disconnect();
+  placementObserver = null;
   clearTimeout(searchTimer);
   document.removeEventListener("pointerdown", outside);
   document.removeEventListener("focusin", outside);
@@ -626,6 +708,7 @@ onUnmounted(() => {
           v-if="open"
           ref="menu"
           class="select-popover"
+          :data-placement="placement"
           :role="saveOption ? 'dialog' : undefined"
           :aria-label="saveOption ? `${label}，候选值管理` : undefined"
           :aria-busy="saveOption ? saving : undefined"
@@ -653,7 +736,17 @@ onUnmounted(() => {
               placeholder="搜索值或别名"
               autocomplete="off"
               spellcheck="false"
-            />
+            /><button
+              v-if="sensitive && toggleReveal"
+              type="button"
+              class="select-reveal-toggle icon-button"
+              :aria-label="revealed ? '隐藏敏感值' : '显示敏感值'"
+              :title="revealed ? '隐藏敏感值' : '显示敏感值'"
+              :disabled="saving || !!editing || !!adding || !!removing"
+              @click.stop="toggleReveal()"
+            >
+              <EyeOff v-if="revealed" :size="14" /><Eye v-else :size="14" />
+            </button>
           </div>
           <p v-if="saveOption" :id="`${listId}-hint`" class="sr-only">
             方向键浏览，Enter 使用；Tab 可编辑值和别名。
@@ -696,6 +789,10 @@ onUnmounted(() => {
                 selected: option.value === modelValue,
                 unavailable: option.disabled,
                 'is-editing': editing?.option.value === option.value,
+                'is-removing': removing?.option.value === option.value,
+                'is-locked':
+                  (!!editing && editing.option.value !== option.value) ||
+                  (!!removing && removing.option.value !== option.value),
               }"
               @pointermove="
                 !option.disabled && !editing && !adding && (active = index)
@@ -709,10 +806,10 @@ onUnmounted(() => {
                   <input
                     v-if="
                       editing?.option.value === option.value &&
-                      editing.field === 'value'
+                      !valueEditDisabled
                     "
-                    :ref="setEditInput"
-                    v-model="editing.text"
+                    :ref="setEditValueInput"
+                    v-model="editing.valueText"
                     class="select-inline-input inline-value"
                     aria-label="编辑候选值"
                     :aria-invalid="!!editing.error"
@@ -726,40 +823,23 @@ onUnmounted(() => {
                     @click.stop
                     @keydown.stop="editKeydown"
                   />
-                  <span v-else class="select-cell select-option-label">
+                  <span
+                    v-else
+                    class="select-cell select-option-label"
+                    :title="
+                      editing?.option.value === option.value &&
+                      valueEditDisabled
+                        ? '先显示敏感值后编辑'
+                        : undefined
+                    "
+                  >
                     <span :title="option.label">{{ option.label }}</span>
-                    <button
-                      type="button"
-                      class="select-cell-edit"
-                      data-option-action="value"
-                      :disabled="
-                        disabled ||
-                        saving ||
-                        !!adding ||
-                        !!removing ||
-                        valueEditDisabled
-                      "
-                      :aria-label="
-                        valueEditDisabled
-                          ? '先显示敏感值后编辑'
-                          : `编辑值 ${option.label}`
-                      "
-                      :title="
-                        valueEditDisabled ? '先显示敏感值后编辑' : '编辑值'
-                      "
-                      @click.stop="startEdit(option, 'value')"
-                    >
-                      <Pencil :size="12" />
-                    </button>
                   </span>
                   <input
-                    v-if="
-                      editing?.option.value === option.value &&
-                      editing.field === 'alias'
-                    "
-                    :ref="setEditInput"
-                    v-model="editing.text"
-                    class="select-inline-input"
+                    v-if="editing?.option.value === option.value"
+                    :ref="setEditAliasInput"
+                    v-model="editing.aliasText"
+                    class="select-inline-input inline-alias"
                     aria-label="编辑别名"
                     :aria-invalid="!!editing.error"
                     :aria-describedby="
@@ -780,17 +860,6 @@ onUnmounted(() => {
                     <span :title="option.description || '未设置别名'">{{
                       option.description || "未设置别名"
                     }}</span>
-                    <button
-                      type="button"
-                      class="select-cell-edit"
-                      data-option-action="alias"
-                      :disabled="disabled || saving || !!adding || !!removing"
-                      :aria-label="`编辑 ${option.label} 的别名`"
-                      title="编辑别名"
-                      @click.stop="startEdit(option, 'alias')"
-                    >
-                      <Pencil :size="12" />
-                    </button>
                   </span>
                 </span>
                 <span
@@ -828,10 +897,28 @@ onUnmounted(() => {
                     :aria-label="`使用 ${option.label}`"
                     @click.stop="choose(index)"
                   >
-                    <Check v-if="option.value === modelValue" :size="15" /><span
-                      v-else
-                      >使用</span
-                    >
+                    <span
+                      v-if="option.value === modelValue"
+                      class="select-current-badge"
+                      >当前</span
+                    ><span v-else>使用</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="select-edit icon-button"
+                    data-option-action="edit"
+                    :aria-label="`编辑候选值 ${option.label}`"
+                    :title="
+                      valueEditDisabled
+                        ? '编辑别名（显示敏感值后可改值）'
+                        : '编辑值和别名'
+                    "
+                    :disabled="
+                      disabled || saving || !!editing || !!adding || !!removing
+                    "
+                    @click.stop="startEdit(option)"
+                  >
+                    <Pencil :size="13" />
                   </button>
                   <button
                     v-if="removeOption"
@@ -889,9 +976,20 @@ onUnmounted(() => {
               aria-label="确认删除候选值"
             >
               <p>
-                删除这个候选值？<span
+                删除候选值「{{ removing.option.label }}」？<span
                   v-if="removing.option.value === modelValue"
-                  >删除后将使用首个剩余值。</span
+                  >删除后将使用首个剩余值「{{
+                    removeFallbackOption
+                      ? [
+                          removeFallbackOption.label,
+                          removeFallbackOption.descriptionPlaceholder
+                            ? ""
+                            : removeFallbackOption.description,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")
+                      : ""
+                  }}」。</span
                 >
               </p>
               <p v-if="removing.error" class="select-create-error" role="alert">
@@ -899,6 +997,7 @@ onUnmounted(() => {
               </p>
               <div class="select-create-actions">
                 <button
+                  ref="removeCancel"
                   type="button"
                   class="secondary-button"
                   :disabled="saving"
@@ -907,7 +1006,6 @@ onUnmounted(() => {
                   取消
                 </button>
                 <button
-                  ref="removeConfirm"
                   type="button"
                   class="danger-button select-remove-save"
                   :disabled="saving"

@@ -1,11 +1,13 @@
 import {
-  compileRules,
+  compileRulesWithMap,
   migrateLegacy,
   validateConfig,
   validateRule,
 } from "./rules";
 import { emptyConfig, type Config, type Rule } from "./types";
 export const CONFIG_KEY = "headerManagerV2";
+export const DNR_MAP_KEY = "headerManagerDnrMap";
+export const DNR_APPLIED_AT_KEY = "headerManagerDnrAppliedAt";
 export function createController(api: typeof chrome) {
   let tail: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -35,7 +37,7 @@ export function createController(api: typeof chrome) {
     return config;
   }
   async function apply(config: Config) {
-    const rules = compileRules(config);
+    const { rules, map } = compileRulesWithMap(config);
     for (const rule of rules) {
       const check = await api.declarativeNetRequest.isRegexSupported({
         regex: rule.condition.regexFilter!,
@@ -49,6 +51,14 @@ export function createController(api: typeof chrome) {
       removeRuleIds: current.map((r) => r.id),
       addRules: rules,
     });
+    try {
+      await api.storage?.session?.set({
+        [DNR_MAP_KEY]: map,
+        [DNR_APPLIED_AT_KEY]: Date.now(),
+      });
+    } catch {
+      /* Session storage may be absent in unit-test mocks or restricted contexts. */
+    }
   }
   async function commit(previous: Config, next: Config) {
     await api.storage.local.set({ headerManagerPending: next });

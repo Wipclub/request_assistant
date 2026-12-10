@@ -250,7 +250,7 @@ try {
     await capture(`editor-${run}.png`);
     await evaluate(
       popup,
-      `document.querySelector('[aria-label="关闭编辑"]').click()`,
+      `document.querySelector('[aria-label="返回列表"]').click()`,
     );
     await until(
       () => evaluate(popup, '!document.querySelector(".editor")'),

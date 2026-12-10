@@ -454,6 +454,87 @@ test("inline edits support a legacy single value, empty values and clearing an a
   assert.equal(validateConfig(config).rules[0]!.value, "");
 });
 
+test("combined inline edits update value and alias atomically and protect concurrent edits", async () => {
+  const f = fixture({
+    ...emptyConfig(),
+    rules: [
+      rule({
+        value: "898",
+        values: ["898", "899"],
+        valueAliases: ["测试", "预发布"],
+      }),
+    ],
+  });
+  await f.controller.sync();
+  await f.controller.mutate((c) =>
+    editRuleValue(c, {
+      id: "legacy-rule",
+      environmentId: "default",
+      value: "898",
+      field: "both",
+      nextValue: "901",
+      nextAlias: "联调环境",
+      previousAlias: "测试",
+    }),
+  );
+  let saved = (await f.controller.read()).rules[0]!;
+  assert.equal(saved.value, "901");
+  assert.deepEqual(saved.values, ["901", "899"]);
+  assert.deepEqual(saved.valueAliases, ["联调环境", "预发布"]);
+  assert.equal(f.installed()[0]!.action.requestHeaders![0]!.value, "901");
+
+  await f.controller.mutate((c) => {
+    c.rules[0]!.valueAliases![1] = "并发别名";
+    return c;
+  });
+  await f.controller.mutate((c) =>
+    editRuleValue(c, {
+      id: "legacy-rule",
+      environmentId: "default",
+      value: "899",
+      field: "both",
+      nextValue: "902",
+      nextAlias: "预发布",
+      previousAlias: "预发布",
+    }),
+  );
+  saved = (await f.controller.read()).rules[0]!;
+  assert.deepEqual(saved.values, ["901", "902"]);
+  assert.deepEqual(saved.valueAliases, ["联调环境", "并发别名"]);
+
+  await assert.rejects(
+    f.controller.mutate((c) =>
+      editRuleValue(c, {
+        id: "legacy-rule",
+        environmentId: "default",
+        value: "902",
+        field: "both",
+        nextValue: "902",
+        nextAlias: "我的别名",
+        previousAlias: "预发布",
+      }),
+    ),
+    /别名已变化/,
+  );
+  await assert.rejects(
+    f.controller.mutate((c) =>
+      editRuleValue(c, {
+        id: "legacy-rule",
+        environmentId: "default",
+        value: "902",
+        field: "both",
+        nextValue: "901",
+        nextAlias: "覆盖失败",
+        previousAlias: "并发别名",
+      }),
+    ),
+    /重复/,
+  );
+  saved = (await f.controller.read()).rules[0]!;
+  assert.deepEqual(saved.values, ["901", "902"]);
+  assert.deepEqual(saved.valueAliases, ["联调环境", "并发别名"]);
+});
+
 test("candidate deletion handles empty/current values, aligned aliases and latest metadata", () => {
   const config = {
     ...emptyConfig(),

@@ -33,11 +33,16 @@ const menuDisabled = computed(
     props.disabled ||
     (props.importDisabled && props.exportDisabled && props.refreshDisabled),
 );
+const placement = ref<"bottom" | "top">("bottom");
 const position = ref({ top: "0px", left: "0px", maxHeight: "240px" });
 let frame = 0;
+let settleDeadline = 0;
+let stableFrames = 0;
+let lastTriggerRect = { top: 0, left: 0, width: 0, height: 0 };
 function close(restore = false) {
   open.value = false;
   cancelAnimationFrame(frame);
+  frame = 0;
   if (restore) trigger.value?.focus({ preventScroll: true });
 }
 function place() {
@@ -45,8 +50,10 @@ function place() {
   const r = trigger.value.getBoundingClientRect();
   const height = menu.value?.offsetHeight || 152;
   const below = innerHeight - r.bottom - 12;
+  const down = below >= height;
+  placement.value = down ? "bottom" : "top";
   const next = {
-    top: `${below >= height ? r.bottom + 6 : Math.max(8, r.top - height - 6)}px`,
+    top: `${down ? r.bottom + 4 : Math.max(8, r.top - height - 4)}px`,
     left: `${Math.max(8, Math.min(r.right - 180, document.documentElement.clientWidth - 188))}px`,
     maxHeight: `${Math.max(48, innerHeight - 16)}px`,
   };
@@ -56,7 +63,32 @@ function place() {
     )
   )
     position.value = next;
-  frame = requestAnimationFrame(place);
+}
+function followTrigger() {
+  if (!open.value || !trigger.value) return;
+  place();
+  const r = trigger.value.getBoundingClientRect();
+  const now = performance.now();
+  const same =
+    Math.abs(r.top - lastTriggerRect.top) < 0.5 &&
+    Math.abs(r.left - lastTriggerRect.left) < 0.5 &&
+    Math.abs(r.width - lastTriggerRect.width) < 0.5 &&
+    Math.abs(r.height - lastTriggerRect.height) < 0.5;
+  lastTriggerRect = {
+    top: r.top,
+    left: r.left,
+    width: r.width,
+    height: r.height,
+  };
+  stableFrames = same ? stableFrames + 1 : 0;
+  if (
+    (now >= settleDeadline && stableFrames >= 2) ||
+    now >= settleDeadline + 100
+  ) {
+    frame = 0;
+    return;
+  }
+  frame = requestAnimationFrame(followTrigger);
 }
 function items() {
   return [
@@ -73,7 +105,12 @@ async function show(last = false) {
   open.value = true;
   await nextTick();
   if (menuDisabled.value || !open.value) return;
+  cancelAnimationFrame(frame);
+  settleDeadline = performance.now() + 320;
+  stableFrames = 0;
+  lastTriggerRect = { top: 0, left: 0, width: 0, height: 0 };
   place();
+  frame = requestAnimationFrame(followTrigger);
   (last ? items().at(-1) : items()[0])?.focus({ preventScroll: true });
 }
 function keydown(event: KeyboardEvent) {
@@ -123,12 +160,17 @@ onMounted(() => {
   document.addEventListener("pointerdown", outside);
   document.addEventListener("focusin", outside);
   document.addEventListener("request-helper:select-open", anotherOpened);
+  document.addEventListener("scroll", place, true);
+  window.addEventListener("resize", place);
 });
 onUnmounted(() => {
   cancelAnimationFrame(frame);
+  frame = 0;
   document.removeEventListener("pointerdown", outside);
   document.removeEventListener("focusin", outside);
   document.removeEventListener("request-helper:select-open", anotherOpened);
+  document.removeEventListener("scroll", place, true);
+  window.removeEventListener("resize", place);
 });
 </script>
 <template>
@@ -163,6 +205,7 @@ onUnmounted(() => {
         :id="id"
         ref="menu"
         class="action-menu"
+        :data-placement="placement"
         :style="position"
         role="menu"
         aria-label="更多操作"

@@ -1,4 +1,6 @@
 export type RuleKind = "header" | "cookie";
+export type RuleOperation = "set" | "append" | "remove";
+export type ResourceScope = "all" | "api" | "document";
 export interface Rule {
   id: string;
   environmentId?: string;
@@ -13,7 +15,66 @@ export interface Rule {
   scope: "global" | "domain" | "regex";
   pattern: string;
   includeSubdomains: boolean;
-  operation: "set" | "append";
+  operation: RuleOperation;
+  /** Optional request URL pathname prefix, e.g. /api/v1 */
+  pathPrefix?: string;
+  /** Optional resource scope: all (default), api (XHR/Fetch), document (frames) */
+  resourceScope?: ResourceScope;
+}
+export interface MatchedRuleHit {
+  count: number;
+  lastTimeStamp: number;
+}
+export interface MatchedRulesReport {
+  supported: boolean;
+  hits: Record<string, MatchedRuleHit>;
+  reason?: string;
+}
+export interface CookieSnapshotItem {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  hostOnly: boolean;
+  secure: boolean;
+  httpOnly: boolean;
+  sameSite: `${chrome.cookies.SameSiteStatus}`;
+  expirationDate?: number;
+  partitionKey?: chrome.cookies.CookiePartitionKey;
+}
+export interface CookieSnapshot {
+  id: string;
+  hostname: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+  cookies: CookieSnapshotItem[];
+}
+export interface CookieDomainSummary {
+  domain: string;
+  count: number;
+  httpOnlyCount: number;
+}
+export interface CrossSiteCopyPlanItem {
+  name: string;
+  sourceDomain: string;
+  target: CookieInput;
+  status: "copy" | "adapted" | "skipped";
+  note?: string;
+}
+export interface CrossSiteCopyResult {
+  cookies: chrome.cookies.Cookie[];
+  copied: number;
+  adapted: number;
+  skipped: number;
+  failed: { name: string; error: string }[];
+}
+export interface SnapshotApplyResult {
+  cookies: chrome.cookies.Cookie[];
+  restored: number;
+  removed: number;
+  skipped: number;
+  failed: { name: string; error: string }[];
 }
 export interface Config {
   version: 2;

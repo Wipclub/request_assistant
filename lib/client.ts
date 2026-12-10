@@ -1,5 +1,18 @@
-import { importRules, planCookies, cookieSnapshot } from "./transfer";
-import type { Config, Context, State, Rule } from "./types";
+import {
+  importBundle,
+  importRules,
+  planCookies,
+  cookieSnapshot,
+} from "./transfer";
+import { planCrossSiteCopy } from "./cookie-snapshots";
+import type {
+  Config,
+  Context,
+  CookieSnapshot,
+  MatchedRulesReport,
+  State,
+  Rule,
+} from "./types";
 import { activeRules, emptyConfig } from "./types";
 import { updateEnvironment } from "./environments";
 import {
@@ -102,6 +115,8 @@ async function previewRequest(type: string, payload: any): Promise<any> {
   let cookies: chrome.cookies.Cookie[] =
     JSON.parse(localStorage.getItem(`${key}-cookies`) || "null") ||
     structuredClone(sampleCookies);
+  let snapshots: CookieSnapshot[] =
+    JSON.parse(localStorage.getItem(`${key}-snapshots`) || "null") || [];
   const state = (): State => ({
     config,
     syncError: "",
@@ -109,19 +124,192 @@ async function previewRequest(type: string, payload: any): Promise<any> {
       ? activeRules(config).filter((r) => r.enabled).length
       : 0,
   });
-  if (type === "CONTEXT")
-    return {
-      url: "https://console.internal.test/orders",
-      hostname: "console.internal.test",
-      host: "console.internal.test",
-      storeId: "0",
-      tabId: 1,
-    } satisfies Context;
+  const previewContext: Context = {
+    url: "https://console.internal.test/orders",
+    hostname: "console.internal.test",
+    host: "console.internal.test",
+    storeId: "0",
+    tabId: 1,
+  };
+  if (type === "CONTEXT") return previewContext;
   if (type === "STATE" || type === "SYNC") return state();
+  if (type === "MATCHED_RULES") {
+    const authRule = activeRules(config).find(
+      (r) => r.id === "preview-auth" && r.enabled && config.enabled,
+    );
+    return {
+      supported: true,
+      hits: authRule
+        ? {
+            [authRule.id]: {
+              count: 3,
+              lastTimeStamp: Date.now() - 8000,
+            },
+          }
+        : {},
+    } satisfies MatchedRulesReport;
+  }
   if (type === "COOKIES") return cookies;
+  if (type === "COOKIE_DOMAINS")
+    return [
+      { domain: "auth.internal.test", count: 2, httpOnlyCount: 1 },
+      { domain: "localhost", count: 1, httpOnlyCount: 0 },
+    ];
+  if (type === "COOKIE_DOMAIN_PREVIEW") {
+    const mockSource = [
+      {
+        name: "sso_token",
+        value: "mock-sso-value",
+        domain: String(payload.sourceHost || "auth.internal.test"),
+        path: "/",
+        secure: true,
+        httpOnly: true,
+        hostOnly: true,
+        sameSite: "lax",
+        session: true,
+        storeId: "0",
+      },
+    ] as chrome.cookies.Cookie[];
+    return planCrossSiteCopy(mockSource, previewContext, cookies, {
+      conflict: payload.conflict,
+    });
+  }
+  if (type === "COPY_COOKIES_FROM_DOMAIN") {
+    const sourceHost = String(payload.sourceHost || "auth.internal.test");
+    const mockSource = [
+      {
+        name: "sso_token",
+        value: "mock-sso-value",
+        domain: sourceHost,
+        path: "/",
+        secure: true,
+        httpOnly: true,
+        hostOnly: true,
+        sameSite: "lax",
+        session: true,
+        storeId: "0",
+      },
+    ] as chrome.cookies.Cookie[];
+    const plan = planCrossSiteCopy(mockSource, previewContext, cookies, {
+      conflict: payload.conflict === "skip" ? "skip" : "replace",
+      selectedKeys: Array.isArray(payload.selectedKeys)
+        ? payload.selectedKeys.map(String)
+        : undefined,
+    });
+    let copied = 0;
+    let adapted = 0;
+    let skipped = 0;
+    for (const item of plan) {
+      if (item.status === "skipped") {
+        skipped++;
+        continue;
+      }
+      const nextCookie = {
+        name: item.target.name,
+        value: item.target.value,
+        domain: item.target.domain,
+        path: item.target.path,
+        secure: item.target.secure,
+        httpOnly: item.target.httpOnly,
+        hostOnly: item.target.hostOnly,
+        sameSite: item.target.sameSite,
+        session: item.target.expirationDate === undefined,
+        ...(item.target.expirationDate !== undefined
+          ? { expirationDate: item.target.expirationDate }
+          : {}),
+        storeId: "0",
+      } as chrome.cookies.Cookie;
+      const idx = cookies.findIndex(
+        (c) =>
+          c.name === nextCookie.name &&
+          c.path === nextCookie.path &&
+          c.domain === nextCookie.domain,
+      );
+      if (idx >= 0) cookies[idx] = nextCookie;
+      else cookies.push(nextCookie);
+      if (item.status === "adapted") adapted++;
+      else copied++;
+    }
+    localStorage.setItem(`${key}-cookies`, JSON.stringify(cookies));
+    return { cookies, copied, adapted, skipped, failed: [] };
+  }
+  if (type === "COOKIE_SNAPSHOTS") return snapshots;
+  if (type === "SAVE_COOKIE_SNAPSHOT") {
+    const name = String(payload.name || "测试账号").trim();
+    const mappedCookies = cookies.map(
+      ({ storeId, session, hostOnly, ...c }) => ({
+        ...c,
+        hostOnly: !!hostOnly,
+      }),
+    );
+    if (payload.overwriteId) {
+      const existing = snapshots.find(
+        (item) => item.id === payload.overwriteId,
+      );
+      if (!existing) throw new Error("快照不存在或已删除");
+      existing.updatedAt = Date.now();
+      existing.cookies = mappedCookies;
+    } else {
+      snapshots.unshift({
+        id: crypto.randomUUID(),
+        hostname: previewContext.hostname,
+        name,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        cookies: mappedCookies,
+      });
+    }
+    localStorage.setItem(`${key}-snapshots`, JSON.stringify(snapshots));
+    return snapshots;
+  }
+  if (type === "RENAME_COOKIE_SNAPSHOT") {
+    const s = snapshots.find((item) => item.id === payload.id);
+    if (s) s.name = String(payload.name || s.name).trim();
+    localStorage.setItem(`${key}-snapshots`, JSON.stringify(snapshots));
+    return snapshots;
+  }
+  if (type === "DELETE_COOKIE_SNAPSHOT") {
+    snapshots = snapshots.filter((item) => item.id !== payload.id);
+    localStorage.setItem(`${key}-snapshots`, JSON.stringify(snapshots));
+    return snapshots;
+  }
+  if (type === "APPLY_COOKIE_SNAPSHOT") {
+    const s = snapshots.find((item) => item.id === payload.id);
+    if (s) {
+      const nextCookies = s.cookies.map((c) => ({
+        ...c,
+        session: c.expirationDate === undefined,
+        storeId: "0",
+      })) as chrome.cookies.Cookie[];
+      if (payload.clearOthers) {
+        cookies = nextCookies;
+      } else {
+        for (const nextCookie of nextCookies) {
+          const idx = cookies.findIndex(
+            (c) =>
+              c.name === nextCookie.name &&
+              c.domain === nextCookie.domain &&
+              c.path === nextCookie.path,
+          );
+          if (idx >= 0) cookies[idx] = nextCookie;
+          else cookies.push(nextCookie);
+        }
+      }
+      localStorage.setItem(`${key}-cookies`, JSON.stringify(cookies));
+    }
+    return {
+      cookies,
+      restored: s?.cookies.length || 0,
+      removed: 0,
+      skipped: 0,
+      failed: [],
+    };
+  }
+  if (type === "RELOAD_TAB") return true;
   if (new URLSearchParams(location.search).get("fail") === "1")
     throw new Error("保存失败，请重试。输入内容已保留");
   if (type === "IMPORT_RULES") config = importRules(config, payload);
+  else if (type === "IMPORT_BUNDLE") config = importBundle(config, payload);
   else if (type === "ADD_RULE_VALUE") config = addRuleValue(config, payload);
   else if (type === "SELECT_RULE_VALUE")
     config = selectRuleValue(config, payload);

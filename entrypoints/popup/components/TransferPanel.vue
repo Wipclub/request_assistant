@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import {
   Check,
   Copy,
@@ -12,6 +12,7 @@ import {
 } from "lucide-vue-next";
 import UiSelect from "./UiSelect.vue";
 import { request } from "../../../lib/client";
+import { isCurlCommand, parseCurl } from "../../../lib/curl";
 import {
   cookieSnapshot,
   exportCookies,
@@ -48,6 +49,7 @@ const busy = ref(false);
 const reveal = ref(false);
 const copied = ref(false);
 const fileInput = ref<HTMLInputElement>();
+let copyTimer: ReturnType<typeof setTimeout> | undefined;
 const options = ref<ImportOptions>({
   target: props.target,
   scope: props.context ? "domain" : "global",
@@ -97,9 +99,46 @@ const exportCount = computed(() =>
 );
 const placeholder = computed(() =>
   props.target === "header"
-    ? "Authorization: Bearer your-token\nX-Environment: staging"
-    : "session_id=your-value; tenant=shanghai",
+    ? "Authorization: Bearer your-token\nX-Environment: staging\n或直接粘贴 DevTools「复制为 cURL」命令"
+    : "session_id=your-value; tenant=shanghai\n或粘贴包含 Cookie 的 cURL 命令",
 );
+const curlSummary = computed(() => {
+  if (!isCurlCommand(text.value)) return null;
+  try {
+    const parsed = parseCurl(text.value);
+    return {
+      ok: true as const,
+      host: parsed.host,
+      headerCount: parsed.headers.length,
+      hasCookie: !!parsed.cookieHeader.trim(),
+      ignoredCount: parsed.ignoredHeaders.length,
+    };
+  } catch (e) {
+    return {
+      ok: false as const,
+      message: e instanceof Error ? e.message : "未能识别该 cURL 命令",
+    };
+  }
+});
+const lastAutoPattern = ref("");
+watch(text, (value) => {
+  if (props.target === "site" || !isCurlCommand(value)) return;
+  try {
+    const parsed = parseCurl(value);
+    if (
+      parsed.host &&
+      options.value.scope === "domain" &&
+      (!options.value.pattern.trim() ||
+        options.value.pattern === props.context?.host ||
+        options.value.pattern === lastAutoPattern.value)
+    ) {
+      options.value.pattern = parsed.host;
+      lastAutoPattern.value = parsed.host;
+    }
+  } catch {
+    /* Ignore incomplete cURL while user is typing. */
+  }
+});
 watch(
   [text, options],
   () => {
@@ -210,10 +249,25 @@ async function copy() {
     await navigator.clipboard.writeText(output.value);
     copied.value = true;
     error.value = "";
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copied.value = false;
+    }, 2200);
   } catch {
     error.value = "无法访问剪贴板，请下载 JSON 文件";
   }
 }
+function handleEscape(): boolean {
+  if (preview.value && !busy.value) {
+    preview.value = false;
+    return true;
+  }
+  return false;
+}
+defineExpose({ handleEscape });
+onUnmounted(() => {
+  clearTimeout(copyTimer);
+});
 function download() {
   const url = URL.createObjectURL(
     new Blob([output.value], { type: "application/json" }),
@@ -267,21 +321,37 @@ function download() {
             <p class="field-help">
               {{
                 target === "header"
-                  ? "每行一个 名称: 值，也支持 JSON 对象或规则文件。"
+                  ? "支持每行 名称: 值、DevTools「复制为 cURL」、JSON 对象或规则文件。"
                   : target === "cookie"
-                    ? "支持 Cookie 请求头或规则文件，仅修改请求。"
-                    : "支持 Cookie 字符串或 JSON。字符串覆盖时保留已有属性；新建默认当前主机、Path=/。"
+                    ? "支持 Cookie 请求头、cURL 命令或规则文件，仅修改请求。"
+                    : "支持 Cookie 字符串、cURL 命令或 JSON。字符串覆盖保留已有属性；新建默认当前主机、Path=/。"
               }}
+            </p>
+            <p
+              v-if="curlSummary?.ok"
+              class="curl-detected"
+              role="status"
+            >
+              <span>
+                已识别 cURL{{ curlSummary.host ? ` · 目标 ${curlSummary.host}` : "" }} ·
+                {{
+                  target === "header"
+                    ? `提取 ${curlSummary.headerCount} 个自定义 Header（忽略 ${curlSummary.ignoredCount} 个内置头）`
+                    : curlSummary.hasCookie
+                      ? "已提取其中的 Cookie"
+                      : "未在该 cURL 中找到 Cookie"
+                }}
+              </span>
             </p>
           </div>
           <template v-if="target !== 'site'">
             <div class="transfer-two-fields">
               <div class="field">
-                <label for="import-scope">文本生效范围</label
+                <label for="import-scope">纯文本生效范围</label
                 ><UiSelect
                   id="import-scope"
                   v-model="options.scope"
-                  label="文本生效范围"
+                  label="纯文本生效范围"
                   :disabled="busy"
                   :options="[
                     { value: 'domain', label: '指定网站' },
@@ -299,6 +369,9 @@ function download() {
                 />
               </div>
             </div>
+            <p class="field-help transfer-scope-note">
+              仅对粘贴的纯文本生效；JSON 规则文件会保留各自生效范围。
+            </p>
             <div v-if="target === 'cookie'" class="field">
               <label for="import-operation">文本注入方式</label
               ><UiSelect
@@ -386,12 +459,29 @@ function download() {
                 }}</strong
                 ><span>{{
                   "pattern" in row.item
-                    ? row.item.scope === "global"
-                      ? "所有网站"
-                      : `${row.item.scope === "regex" ? "正则 · " : ""}${row.item.pattern}${row.item.scope === "domain" && row.item.includeSubdomains ? " 及子域" : ""}`
+                    ? [
+                        row.item.scope === "global"
+                          ? "所有网站"
+                          : `${row.item.scope === "regex" ? "正则 · " : ""}${row.item.pattern}${row.item.scope === "domain" && row.item.includeSubdomains ? " 及子域" : ""}`,
+                        row.item.pathPrefix ? `路径 ${row.item.pathPrefix}*` : "",
+                        row.item.resourceScope === "api"
+                          ? "仅 API"
+                          : row.item.resourceScope === "document"
+                            ? "仅页面"
+                            : "",
+                        row.item.kind === "header" &&
+                        row.item.operation !== "set"
+                          ? row.item.operation === "append"
+                            ? "追加"
+                            : "删除请求头"
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")
                     : `${row.item.domain} · ${row.item.path}`
                 }}</span>
                 <span
+                  v-if="!('operation' in row.item && row.item.operation === 'remove')"
                   class="transfer-value"
                   :title="reveal ? row.item.value : undefined"
                   >{{
@@ -422,9 +512,11 @@ function download() {
                   }}</span
                 >
                 <span v-else-if="row.item.kind === 'cookie'">{{
-                  row.item.operation === "append"
-                    ? "追加到已有 Cookie 头"
-                    : "替换整段 Cookie 头"
+                  row.item.operation === "remove"
+                    ? "删除请求 Cookie 头"
+                    : row.item.operation === "append"
+                      ? "追加到已有 Cookie 头"
+                      : "替换整段 Cookie 头"
                 }}</span>
               </div>
               <span class="transfer-action" :class="row.action">{{

@@ -1,7 +1,24 @@
 import { defineBackground } from "wxt/utils/define-background";
+import { refreshActionBadge } from "../lib/badge";
+import {
+  applySnapshot,
+  deleteSnapshot,
+  executeCrossSiteCopy,
+  listCookieDomains,
+  listCookiesForDomain,
+  listSnapshots,
+  planCrossSiteCopy,
+  renameSnapshot,
+  saveSnapshot,
+} from "../lib/cookie-snapshots";
 import { importCookies } from "../lib/cookie-transfer";
-import { importRules, type ImportRequest } from "../lib/transfer";
+import {
+  importBundle,
+  importRules,
+  type ImportRequest,
+} from "../lib/transfer";
 import { createController } from "../lib/controller";
+import { queryMatchedRules } from "../lib/matched";
 import { updateEnvironment } from "../lib/environments";
 import {
   addRuleValue,
@@ -25,17 +42,52 @@ import {
 export default defineBackground(() => {
   const controller = createController(chrome);
   let cookieQueue: Promise<unknown> = Promise.resolve();
-  const ready = controller.sync().catch(() => {});
+  async function syncBadge(tab?: chrome.tabs.Tab) {
+    try {
+      const config = await controller.read();
+      await refreshActionBadge(chrome, config, controller.status(), tab);
+    } catch {
+      /* Badge updates are best-effort UI feedback. */
+    }
+  }
+  const ready = controller
+    .sync()
+    .catch(() => {})
+    .finally(() => {
+      void syncBadge();
+    });
   chrome.runtime.onStartup.addListener(() => {
-    void controller.sync().catch(() => {});
+    void controller
+      .sync()
+      .catch(() => {})
+      .finally(() => syncBadge());
   });
   chrome.runtime.onInstalled.addListener(() => {
-    void controller.sync().catch(() => {});
+    void controller
+      .sync()
+      .catch(() => {})
+      .finally(() => syncBadge());
+  });
+  chrome.tabs?.onActivated.addListener(({ tabId }) => {
+    void chrome.tabs
+      .get(tabId)
+      .then((tab) => syncBadge(tab))
+      .catch(() => {});
+  });
+  chrome.tabs?.onUpdated.addListener((_tabId, changeInfo, tab) => {
+    if (tab.active && (changeInfo.url || changeInfo.status === "complete"))
+      void syncBadge(tab);
+  });
+  chrome.windows?.onFocusChanged.addListener((windowId) => {
+    if (windowId !== chrome.windows.WINDOW_ID_NONE) void syncBadge();
   });
   async function state() {
+    const config = await controller.read();
+    const syncError = controller.status();
+    void refreshActionBadge(chrome, config, syncError).catch(() => {});
     return {
-      config: await controller.read(),
-      syncError: controller.status(),
+      config,
+      syncError,
       dynamicRuleCount: (await chrome.declarativeNetRequest.getDynamicRules())
         .length,
     };
@@ -50,9 +102,25 @@ export default defineBackground(() => {
       case "SYNC":
         await controller.sync();
         return state();
+      case "MATCHED_RULES": {
+        const payload = (message.payload || {}) as { tabId?: number };
+        return queryMatchedRules(chrome, () => controller.read(), payload.tabId);
+      }
       case "IMPORT_RULES":
         await controller.mutate((c) =>
           importRules(c, message.payload as ImportRequest),
+        );
+        return state();
+      case "IMPORT_BUNDLE":
+        await controller.mutate((c) =>
+          importBundle(
+            c,
+            message.payload as {
+              text: string;
+              conflict: "skip" | "replace";
+              expected: string;
+            },
+          ),
         );
         return state();
       case "IMPORT_COOKIES": {
@@ -132,23 +200,97 @@ export default defineBackground(() => {
         return state();
       case "COOKIES":
       case "WRITE_COOKIE":
-      case "DELETE_COOKIE": {
+      case "DELETE_COOKIE":
+      case "COOKIE_DOMAINS":
+      case "COOKIE_DOMAIN_PREVIEW":
+      case "COPY_COOKIES_FROM_DOMAIN":
+      case "COOKIE_SNAPSHOTS":
+      case "SAVE_COOKIE_SNAPSHOT":
+      case "RENAME_COOKIE_SNAPSHOT":
+      case "DELETE_COOKIE_SNAPSHOT":
+      case "APPLY_COOKIE_SNAPSHOT":
+      case "RELOAD_TAB": {
         const context = await currentContext(chrome);
         if (!context) throw new Error("请先打开一个 HTTP / HTTPS 网站");
         // Bind every action to the tab shown to the user; switching tabs cannot redirect a write.
-        const payload = message.payload as {
-          url: string;
-          cookie?: chrome.cookies.Cookie;
-          input?: CookieInput;
-        };
+        const payload = (message.payload || {}) as Record<string, any>;
         if (payload.url !== context.url)
           throw new Error("当前网站已变化，请重新打开插件");
         if (message.type === "COOKIES") return listCookies(chrome, context);
+        if (message.type === "COOKIE_DOMAINS")
+          return listCookieDomains(chrome, context);
+        if (message.type === "COOKIE_DOMAIN_PREVIEW") {
+          const sourceCookies = await listCookiesForDomain(
+            chrome,
+            context,
+            String(payload.sourceHost || ""),
+          );
+          const existing = await listCookies(chrome, context);
+          return planCrossSiteCopy(sourceCookies, context, existing, {
+            conflict: payload.conflict === "skip" ? "skip" : "replace",
+          });
+        }
+        if (message.type === "COOKIE_SNAPSHOTS")
+          return listSnapshots(chrome, context.hostname);
+        if (message.type === "RELOAD_TAB") {
+          if (context.tabId !== undefined)
+            await chrome.tabs.reload(context.tabId);
+          return true;
+        }
         const run = cookieQueue.then(async () => {
-          if (message.type === "WRITE_COOKIE")
-            await writeCookie(chrome, context, payload.input!);
-          else await removeCookie(chrome, context, payload.cookie!);
-          return listCookies(chrome, context);
+          if (message.type === "RENAME_COOKIE_SNAPSHOT")
+            return renameSnapshot(
+              chrome,
+              context.hostname,
+              String(payload.id || ""),
+              String(payload.name || ""),
+            );
+          if (message.type === "DELETE_COOKIE_SNAPSHOT")
+            return deleteSnapshot(
+              chrome,
+              context.hostname,
+              String(payload.id || ""),
+            );
+          if (message.type === "COPY_COOKIES_FROM_DOMAIN") {
+            return executeCrossSiteCopy(chrome, {
+              url: context.url,
+              sourceHost: String(payload.sourceHost || ""),
+              selectedKeys: Array.isArray(payload.selectedKeys)
+                ? payload.selectedKeys.map(String)
+                : undefined,
+              conflict: payload.conflict === "skip" ? "skip" : "replace",
+            });
+          }
+          const fresh = await currentContext(chrome);
+          if (
+            !fresh ||
+            fresh.url !== context.url ||
+            fresh.storeId !== context.storeId
+          )
+            throw new Error("当前网站已变化，请重新打开插件");
+          if (message.type === "WRITE_COOKIE") {
+            await writeCookie(chrome, fresh, payload.input as CookieInput);
+            return listCookies(chrome, fresh);
+          }
+          if (message.type === "DELETE_COOKIE") {
+            await removeCookie(
+              chrome,
+              fresh,
+              payload.cookie as chrome.cookies.Cookie,
+            );
+            return listCookies(chrome, fresh);
+          }
+          if (message.type === "SAVE_COOKIE_SNAPSHOT") {
+            return saveSnapshot(chrome, fresh, {
+              name: String(payload.name || ""),
+              overwriteId: payload.overwriteId,
+            });
+          }
+          return applySnapshot(chrome, fresh, {
+            id: String(payload.id || ""),
+            clearOthers: !!payload.clearOthers,
+            reloadTab: !!payload.reloadTab,
+          });
         });
         cookieQueue = run.catch(() => {});
         return run;

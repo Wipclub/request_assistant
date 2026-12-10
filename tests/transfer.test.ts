@@ -1,12 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  bundleSnapshot,
   cookieSnapshot,
+  exportBundle,
   exportCookies,
   exportRules,
+  importBundle,
   importRules,
+  parseBundle,
   parseCookies,
   parseRules,
+  planBundleImport,
   planRules,
   ruleSnapshot,
   type ImportOptions,
@@ -328,4 +333,127 @@ test("all-group rule limit is enforced without changing installed or saved confi
   );
   assert.deepEqual(await c.read(), before);
   assert.equal(dnr[0].action.requestHeaders[0].value, "a");
+});
+
+test("bundle export redacts sensitive headers/cookies safely and supports round-trip environment import", () => {
+  const c = emptyConfig();
+  c.environments.push({ id: "staging", name: "预发布" });
+  c.rules = [
+    {
+      ...parseRules("Authorization: secret-1\nX-Debug: true", options)[0]!,
+      id: "r1",
+      environmentId: "default",
+      value: "secret-1",
+      values: ["secret-1", "secret-2"],
+      valueAliases: ["主力", "备用"],
+    },
+    {
+      ...parseRules("Cookie: sid=real-val; env=prod", {
+        ...options,
+        target: "cookie",
+      })[0]!,
+      id: "r2",
+      environmentId: "staging",
+    },
+    {
+      ...parseRules("X-Public: ok", options)[0]!,
+      id: "r3",
+      environmentId: "staging",
+    },
+  ];
+
+  const singleRedacted = exportBundle(c, {
+    scope: "environment",
+    environmentId: "default",
+    redact: true,
+  });
+  const parsedSingle = parseBundle(singleRedacted);
+  assert.equal(parsedSingle.redacted, true);
+  assert.equal(parsedSingle.environments.length, 1);
+  assert.equal(parsedSingle.environments[0]!.rules[0]!.value, "<REDACTED_1>");
+  assert.deepEqual(parsedSingle.environments[0]!.rules[0]!.values, [
+    "<REDACTED_1>",
+    "<REDACTED_2>",
+  ]);
+
+  const allRedacted = exportBundle(c, { scope: "all", redact: true });
+  const parsedAll = parseBundle(allRedacted);
+  assert.equal(parsedAll.environments.length, 2);
+  assert.equal(
+    parsedAll.environments[1]!.rules[0]!.value,
+    "sid=<REDACTED>; env=<REDACTED>",
+  );
+  assert.equal(parsedAll.environments[1]!.rules[1]!.value, "ok");
+
+  const target = emptyConfig();
+  const plan = planBundleImport(target, allRedacted, "replace");
+  assert.equal(plan.redacted, true);
+  assert.equal(plan.rows[0]!.action, "replace");
+  assert.equal(plan.rows[1]!.action, "add");
+
+  const imported = importBundle(structuredClone(target), {
+    text: allRedacted,
+    conflict: "replace",
+    expected: bundleSnapshot(target),
+  });
+  assert.equal(imported.environments.length, 2);
+  assert.equal(imported.rules.length, 3);
+  assert.throws(
+    () =>
+      importBundle(structuredClone(target), {
+        text: allRedacted,
+        conflict: "skip",
+        expected: "stale",
+      }),
+    /已变化/,
+  );
+
+  // Broadened redaction covers X-Session / Bearer / JWT values and planBundleImport rejects oversized bundles
+  const jwtCfg = emptyConfig();
+  jwtCfg.rules = [
+    {
+      ...parseRules("X-Session: secret-sess", options)[0]!,
+      id: "s1",
+      environmentId: "default",
+    },
+    {
+      ...parseRules("X-Custom: Bearer my-bearer-secret", options)[0]!,
+      id: "s2",
+      environmentId: "default",
+    },
+    {
+      ...parseRules("X-Jwt: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig", options)[0]!,
+      id: "s3",
+      environmentId: "default",
+    },
+  ];
+  const jwtBundle = parseBundle(exportBundle(jwtCfg, { scope: "all", redact: true }));
+  assert.deepEqual(
+    jwtBundle.environments[0]!.rules.map((r) => r.value),
+    ["<REDACTED>", "<REDACTED>", "<REDACTED>"],
+  );
+
+  const hugeCfg = emptyConfig();
+  hugeCfg.environments = [
+    { id: "e1", name: "EnvA" },
+    { id: "e2", name: "EnvB" },
+  ];
+  hugeCfg.activeEnvironmentId = "e1";
+  hugeCfg.rules = [
+    ...Array.from({ length: 300 }, (_, i) => ({
+      ...parseRules(`X-A-${i}: 1`, options)[0]!,
+      id: `a-${i}`,
+      environmentId: "e1",
+    })),
+    ...Array.from({ length: 200 }, (_, i) => ({
+      ...parseRules(`X-B-${i}: 1`, options)[0]!,
+      id: `b-${i}`,
+      environmentId: "e2",
+    })),
+  ];
+  const extraBundle = exportBundle(c, { scope: "all", redact: false });
+  assert.throws(
+    () => planBundleImport(hugeCfg, extraBundle, "skip"),
+    /500/,
+  );
 });

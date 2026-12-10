@@ -9,8 +9,8 @@
 无需安装 Node.js，也不需要运行开发命令。Chrome 版本需为 **132 或更新版本**。
 
 1. 打开仓库的 [Actions → 手动打包 ZIP](https://github.com/ZhaoJiSen/request_assistant/actions/workflows/package.yml)，点击 **Run workflow**。
-2. 选择代码分支，输入版本号（如 `2.2.0`），再次点击 **Run workflow**。
-3. 等待运行成功，在仓库的 [Releases](https://github.com/ZhaoJiSen/request_assistant/releases) 找到对应版本，下载附件 `request-helper-2.2.0-chrome.zip`，解压到准备长期保留的目录。
+2. 选择代码分支，输入版本号（如 `2.3.0`），再次点击 **Run workflow**。
+3. 等待运行成功，在仓库的 [Releases](https://github.com/ZhaoJiSen/request_assistant/releases) 找到对应版本，下载附件 `request-helper-2.3.0-chrome.zip`，解压到准备长期保留的目录。
 4. 打开 `chrome://extensions/`，开启右上角「开发者模式」；点击「加载已解压的扩展程序」，选择包含 **`manifest.json`** 的解压目录。
 5. 在工具栏固定「请求助手」，打开需要调试的网站后点击插件图标。首次替换其他旧版插件时先停用旧版，避免重复修改请求。
 
@@ -27,13 +27,24 @@
 
 ## 三种能力
 
-| 页签        | 行为                                                       | 持续时间                                               |
-| ----------- | ---------------------------------------------------------- | ------------------------------------------------------ |
-| Header      | 按全局或请求目标域名设置请求头；同名网站规则优先于全局规则 | 规则保存到本机，浏览器重启后仍保留                     |
-| 请求 Cookie | 替换整段 Cookie 头，或者追加 Cookie 内容                   | 仅影响后续匹配请求，不修改浏览器保存的 Cookie          |
-| 网站 Cookie | 查看当前网站及父域的 Cookie，写入、编辑、删除              | 实际修改浏览器 Cookie；会话/到期时间由 Cookie 属性决定 |
+| 页签        | 行为                                                                            | 持续时间                                               |
+| ----------- | ------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Header      | 按全局或域名+路径前缀/请求类型设置、追加或删除请求头；同名精确规则优先          | 规则保存到本机，浏览器重启后仍保留                     |
+| 请求 Cookie | 替换整段 Cookie 头、追加 Cookie 内容或移除 Cookie 请求头                        | 仅影响后续匹配请求，不修改浏览器保存的 Cookie          |
+| 网站 Cookie | 查看当前网站及父域 Cookie，写入/编辑/删除、跨站复制登录态与多账号快照一键切换   | 实际修改浏览器 Cookie；会话/到期时间由 Cookie 属性决定 |
 
-点击条目或铅笔按钮编辑；眼睛按钮显示/隐藏敏感值；删除前有二次确认。Header 值允许为空。
+点击条目编辑，悬停或聚焦右侧操作区提供快捷编辑、复制规则与删除（删除前二次确认）；眼睛按钮显示/隐藏敏感值；Header 值允许为空。
+
+### 规则作用域、命中反馈与工具栏徽章
+
+- **操作类型**：Header 支持「设置 / 覆盖」「追加（限标准多值请求头）」和「移除请求头」；请求 Cookie 支持「替换整段」「追加」和「移除」。
+- **精细范围**：支持配置路径前缀（如 `/api`）与请求类型范围（全部请求 / 仅 API `XHR/Fetch/WebSocket` / 仅页面文档），并严格按目录边界匹配。
+- **工具栏徽章与命中次数**：扩展图标自动显示当前网页匹配到的启用规则数（暂停显示 `OFF`，同步异常显示 `!`）；点击工具栏图标打开弹窗后可读取 Chrome `declarativeNetRequest.getMatchedRules` 展示规则实时命中次数。
+
+### 跨站复制登录态与账号快照
+
+- **跨站复制登录态**：在网站 Cookie 页一键打开，从任意已登录站点选取 Cookie（支持 `HttpOnly`）复制到当前调试站点；复制前自动预览「新增 / 覆盖 / 跳过 / HTTP 属性适配（自动去 `Secure` / 调整 `SameSite=Lax` / 拦截 `__Secure-`/`__Host-` 前缀）」。
+- **多账号 Cookie 快照**：按站点保存最多 20 组账号登录态（单次开关支持「切换前清空现有 Cookie」与「自动刷新当前页」），可在管理员、测试号等身份间一键切换。
 
 顶部总开关只暂停 **Header 与请求 Cookie 注入**，不会撤销已写入的网站 Cookie。停用单条规则只改变其后续注入行为。
 
@@ -123,13 +134,14 @@ evidence/                   页面截图、录像、浏览器验证报告
 专项验证：现代 Node 下运行 `node --import tsx --test tests/environments.test.ts`、`node tests/environment-browser.mjs`；原有浏览器回归与原生弹窗检查继续适用。所有选择菜单均在扩展内渲染，不依赖系统原生 select。
 
 
-### 批量导入与导出
+### 批量导入、cURL 粘贴与脱敏配置备份
 
-三个标签页右上角均提供“导入 / 导出”。导入支持直接粘贴或选择 JSON / TXT 文件，先解析、检查新增/覆盖/跳过，再确认写入。
+三个标签页右上角均提供“导入 / 导出”。导入支持直接粘贴、DevTools「Copy as cURL」（Bash 或 Windows CMD）或选择 JSON / TXT 文件，先解析、检查新增/覆盖/跳过，再确认写入。
 
-- **Header**：每行 `X-Environment: staging`；也支持 `{ "X-Environment": "staging" }` 或插件导出的规则 JSON。
-- **请求 Cookie**：粘贴 `tenant=shanghai; debug=1` 或 `Cookie: tenant=shanghai; debug=1`；也支持规则 JSON。它只修改请求头。
-- **网站 Cookie**：粘贴 Cookie 字符串，或导入 Chrome Cookie 数组/插件导出的 Cookie JSON。JSON 会保留 Cookie 属性；字符串覆盖同一项时保留已有属性，新建项使用当前主机与 `/`。
+- **Header**：每行 `X-Environment: staging`；支持 `{ "X-Environment": "staging" }`、规则 JSON，以及直接粘贴 cURL（自动识别 `-H` 请求头、过滤浏览器传输头并回填目标域名）。
+- **请求 Cookie**：粘贴 `tenant=shanghai; debug=1`、`Cookie: ...`、cURL 中的 Cookie，或规则 JSON。它只修改请求头。
+- **网站 Cookie**：粘贴 Cookie 字符串、cURL Cookie，或导入 Chrome Cookie 数组/插件导出的 Cookie JSON。JSON 会保留 Cookie 属性；字符串覆盖同一项时保留已有属性，新建项使用当前主机与 `/`。
+- **脱敏配置备份包**：在「管理环境」底部支持导出单个或全部环境为 `request-helper.bundle` JSON（默认开启敏感 Token/Cookie/Authorization 脱敏，便于团队分享），也支持整包预览与按冲突策略导入。
 - 默认跳过已有项，选“覆盖”才修改现有值。规则重复判断包含生效范围；网站 Cookie 包含名称、Domain、Path 与分区。一次最多 500 条，输入/文件最大 1 MB。
 - 规则只操作当前环境；网站 Cookie 与环境无关。导出当前标签的全部内容，不受搜索筛选影响，规则包括已停用项。
 - 导出支持复制或下载 JSON，可再次导入。包含明文 Cookie / Token，请妥善保管。

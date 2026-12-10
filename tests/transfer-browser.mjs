@@ -363,7 +363,7 @@ try {
     false,
   );
   await snapshot("stale-rule-error");
-  await click('[aria-label="关闭编辑"]');
+  await click('[aria-label="返回列表"]');
   await gone(".editor");
   passed(
     "a stale rule preview cannot overwrite a concurrently changed configuration",
@@ -421,7 +421,7 @@ try {
     JSON.parse(await evaluate(popup, "navigator.clipboard.readText()")).format,
     "request-helper.rules",
   );
-  await click('[aria-label="关闭编辑"]');
+  await click('[aria-label="返回列表"]');
   await gone(".editor");
   passed(
     "export stays masked until revealed, downloads complete JSON and copies with a real user gesture",
@@ -474,7 +474,7 @@ try {
   );
   assert.equal(requestExport.rules.length, 1);
   assert.equal(requestExport.rules[0].kind, "cookie");
-  await click('[aria-label="关闭编辑"]');
+  await click('[aria-label="返回列表"]');
   await gone(".editor");
   passed(
     "request Cookie paste imports one injection rule and exports only the current Cookie tab",
@@ -591,7 +591,7 @@ try {
       Date.now() / 1000,
   );
   assert.equal(jarExport.cookies[0].storeId, undefined);
-  await click('[aria-label="关闭编辑"]');
+  await click('[aria-label="返回列表"]');
   await gone(".editor");
   await openImport("bulk_sid=changed; new_item=added");
   await click(".import-submit");
@@ -665,7 +665,7 @@ try {
     false,
   );
   await snapshot("cookie-stale-error");
-  await click('[aria-label="关闭编辑"]');
+  await click('[aria-label="返回列表"]');
   await gone(".editor");
   passed(
     "website Cookie changes after preview cause a safe error without writing the stale batch",
@@ -745,7 +745,7 @@ try {
   passed(
     "short popup scrolls the form while keeping confirmation visible and respects reduced motion",
   );
-  await click('[aria-label="关闭编辑"]');
+  await click('[aria-label="返回列表"]');
   await gone(".editor");
   await openImport(
     Array.from({ length: 40 }, (_, i) => `long_${i}=value`).join("; "),
