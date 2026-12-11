@@ -1,21 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import {
   Check,
+  ClipboardPaste,
   Copy,
   Download,
   Eye,
   EyeOff,
-  FileUp,
   Info,
   RefreshCw,
 } from "lucide-vue-next";
 import UiSelect from "./UiSelect.vue";
-import {
-  isEphemeralActionPopup,
-  openStandaloneImportWindow,
-  request,
-} from "../../../lib/client";
+import { request } from "../../../lib/client";
 import { isCurlCommand, parseCurl } from "../../../lib/curl";
 import {
   cookieSnapshot,
@@ -36,8 +32,6 @@ const props = defineProps<{
   config: Config;
   context: Context | null;
   cookies: chrome.cookies.Cookie[];
-  standalone?: boolean;
-  sourceTabId?: number;
 }>();
 const emit = defineEmits<{
   done: [message: string];
@@ -54,10 +48,7 @@ const expected = ref("");
 const busy = ref(false);
 const reveal = ref(false);
 const copied = ref(false);
-const fileInput = ref<HTMLInputElement>();
-const chooseFileBtn = ref<HTMLButtonElement>();
-const inActionPopup = ref(false);
-const draggingFile = ref(false);
+const importTextarea = ref<HTMLTextAreaElement>();
 let copyTimer: ReturnType<typeof setTimeout> | undefined;
 const options = ref<ImportOptions>({
   target: props.target,
@@ -190,46 +181,26 @@ function inspect() {
     error.value = e instanceof Error ? e.message : "解析失败";
   }
 }
-async function loadSelectedFile(file: File) {
+async function pasteFromClipboard() {
+  if (busy.value) return;
   error.value = "";
-  if (file.size > MAX_IMPORT_BYTES) throw new Error("文件不能超过 1 MB");
-  text.value = await file.text();
-  feedback.value = `已读取 ${file.name}`;
-}
-async function chooseFile(event: Event) {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file) return;
   try {
-    await loadSelectedFile(file);
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : "无法读取文件";
-  } finally {
-    input.value = "";
+    const content = await navigator.clipboard.readText();
+    if (!content.trim()) {
+      error.value = "剪贴板为空，请先复制需要导入的内容";
+      importTextarea.value?.focus();
+      return;
+    }
+    if (new TextEncoder().encode(content).length > MAX_IMPORT_BYTES) {
+      error.value = "剪贴板内容不能超过 1 MB";
+      return;
+    }
+    text.value = content;
+    feedback.value = "已从剪贴板读取内容";
+  } catch {
+    error.value = "无法读取剪贴板，请直接在下方按 Ctrl/Cmd+V 粘贴";
+    importTextarea.value?.focus();
   }
-}
-async function dropFile(event: DragEvent) {
-  draggingFile.value = false;
-  if (busy.value) return;
-  const file = event.dataTransfer?.files?.[0];
-  if (!file) return;
-  try {
-    await loadSelectedFile(file);
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : "无法读取文件";
-  }
-}
-function triggerChooseFile() {
-  if (busy.value) return;
-  if (inActionPopup.value) {
-    void openStandaloneImportWindow({
-      view: "transfer-import",
-      target: props.target,
-      sourceTabId: props.sourceTabId ?? props.context?.tabId,
-    });
-    return;
-  }
-  fileInput.value?.click();
 }
 async function submit() {
   if (busy.value) return;
@@ -241,7 +212,6 @@ async function submit() {
     text: text.value,
     environmentId: props.config.activeEnvironmentId,
     url: props.context?.url,
-    ...(props.sourceTabId !== undefined ? { tabId: props.sourceTabId } : {}),
     expected: expected.value,
   };
   try {
@@ -302,13 +272,6 @@ function handleEscape(): boolean {
   return false;
 }
 defineExpose({ handleEscape });
-onMounted(async () => {
-  inActionPopup.value = await isEphemeralActionPopup();
-  if (props.standalone && props.mode === "import") {
-    await nextTick();
-    chooseFileBtn.value?.focus();
-  }
-});
 onUnmounted(() => {
   clearTimeout(copyTimer);
 });
@@ -333,46 +296,23 @@ function download() {
       </p>
       <template v-if="mode === 'import'">
         <template v-if="!preview">
-          <p v-if="standalone" class="info-box">
-            <Info :size="16" />独立窗口模式：点击「选择文件」或拖入文件即可导入，窗口不会自动关闭。
-          </p>
-          <div
-            class="field transfer-source import-dropzone"
-            :class="{ 'is-dragging': draggingFile }"
-            @dragover.prevent="draggingFile = true"
-            @dragleave="draggingFile = false"
-            @drop.prevent="dropFile"
-          >
+          <div class="field transfer-source">
             <div class="values-heading">
               <label for="import-text">{{
                 target === "header" ? "粘贴 Header" : "粘贴 Cookie"
               }}</label
               ><button
-                ref="chooseFileBtn"
                 type="button"
-                class="text-button"
+                class="text-button paste-clipboard-button"
                 :disabled="busy"
-                :title="
-                  inActionPopup
-                    ? '将在独立窗口中选择文件，避免弹窗自动关闭'
-                    : '从本地文件读取导入内容'
-                "
-                @click="triggerChooseFile"
+                @click="pasteFromClipboard"
               >
-                <FileUp :size="14" />选择文件
+                <ClipboardPaste :size="14" />从剪贴板粘贴
               </button>
             </div>
-            <input
-              ref="fileInput"
-              class="visually-hidden"
-              type="file"
-              accept=".json,.txt,application/json,text/plain"
-              aria-label="选择导入文件"
-              :disabled="busy"
-              @change="chooseFile"
-            />
             <textarea
               id="import-text"
+              ref="importTextarea"
               v-model="text"
               :placeholder="placeholder"
               :disabled="busy"
@@ -382,10 +322,10 @@ function download() {
             <p class="field-help">
               {{
                 target === "header"
-                  ? "支持每行 名称: 值、DevTools「复制为 cURL」、JSON 对象或规则文件。"
+                  ? "支持每行 名称: 值、DevTools「复制为 cURL」、JSON 对象或导出的规则 JSON。"
                   : target === "cookie"
-                    ? "支持 Cookie 请求头、cURL 命令或规则文件，仅修改请求。"
-                    : "支持 Cookie 字符串、cURL 命令或 JSON。字符串覆盖保留已有属性；新建默认当前主机、Path=/。"
+                    ? "支持 Cookie 请求头、cURL 命令或导出的规则 JSON，仅修改请求。"
+                    : "支持 Cookie 字符串、cURL 命令或导出的 Cookie JSON。字符串覆盖保留已有属性；新建默认当前主机、Path=/。"
               }}
             </p>
             <p

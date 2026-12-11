@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import {
   Check,
+  ClipboardPaste,
   Copy,
   Download,
-  FileUp,
   Info,
   Pencil,
   Plus,
@@ -12,10 +12,6 @@ import {
   Upload,
 } from "lucide-vue-next";
 import UiSelect from "./UiSelect.vue";
-import {
-  isEphemeralActionPopup,
-  openStandaloneImportWindow,
-} from "../../../lib/client";
 import {
   bundleSnapshot,
   exportBundle,
@@ -26,8 +22,6 @@ import type { Config, EnvironmentCommand } from "../../../lib/types";
 const props = defineProps<{
   config: Config;
   busy: boolean;
-  standalone?: boolean;
-  initialBundleImport?: boolean;
   onChange: (command: EnvironmentCommand) => Promise<void>;
   onImportBundle: (payload: {
     text: string;
@@ -55,11 +49,7 @@ const redactExport = ref(true);
 const importingBundle = ref(false);
 const bundleText = ref("");
 const bundleConflict = ref<"skip" | "replace">("skip");
-const bundleFileInput = ref<HTMLInputElement>();
 const bundleTextarea = ref<HTMLTextAreaElement>();
-const chooseBundleBtn = ref<HTMLButtonElement>();
-const inActionPopup = ref(false);
-const draggingFile = ref(false);
 let statusTimer: ReturnType<typeof setTimeout> | undefined;
 let formTrigger: HTMLElement | null = null;
 const bundlePlan = computed(() => {
@@ -198,6 +188,21 @@ function downloadBundle(scope: "environment" | "all") {
     `已下载${scope === "all" ? "全库" : "当前环境"}备份包（${redactExport.value ? "敏感值已脱敏" : "含完整值"}）`,
   );
 }
+async function copyBundle(scope: "environment" | "all") {
+  error.value = "";
+  const content = exportBundle(props.config, {
+    scope,
+    redact: redactExport.value,
+  });
+  try {
+    await navigator.clipboard.writeText(content);
+    showStatus(
+      `已复制${scope === "all" ? "全部环境" : "当前环境"}备份 JSON（${redactExport.value ? "敏感值已脱敏" : "含完整值"}）`,
+    );
+  } catch {
+    downloadBundle(scope);
+  }
+}
 async function openBundleImport() {
   formTrigger = document.activeElement as HTMLElement | null;
   editing.value = null;
@@ -220,41 +225,25 @@ function closeBundleImport() {
     if (formTrigger?.isConnected) formTrigger.focus({ preventScroll: true });
   });
 }
-async function loadBundleFile(file: File) {
+async function pasteBundleFromClipboard() {
+  if (props.busy) return;
   error.value = "";
-  if (file.size > MAX_IMPORT_BYTES) throw new Error("文件不能超过 1 MB");
-  bundleText.value = await file.text();
-}
-async function chooseBundleFile(event: Event) {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file) return;
   try {
-    await loadBundleFile(file);
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : "无法读取文件";
-  } finally {
-    input.value = "";
+    const content = await navigator.clipboard.readText();
+    if (!content.trim()) {
+      error.value = "剪贴板为空，请先复制备份包 JSON";
+      bundleTextarea.value?.focus();
+      return;
+    }
+    if (new TextEncoder().encode(content).length > MAX_IMPORT_BYTES) {
+      error.value = "剪贴板内容不能超过 1 MB";
+      return;
+    }
+    bundleText.value = content;
+  } catch {
+    error.value = "无法读取剪贴板，请直接在下方按 Ctrl/Cmd+V 粘贴";
+    bundleTextarea.value?.focus();
   }
-}
-async function dropBundleFile(event: DragEvent) {
-  draggingFile.value = false;
-  if (props.busy) return;
-  const file = event.dataTransfer?.files?.[0];
-  if (!file) return;
-  try {
-    await loadBundleFile(file);
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : "无法读取文件";
-  }
-}
-function triggerBundleFile() {
-  if (props.busy) return;
-  if (inActionPopup.value) {
-    void openStandaloneImportWindow({ view: "bundle-import" });
-    return;
-  }
-  bundleFileInput.value?.click();
 }
 async function submitBundleImport() {
   if (props.busy || !bundlePlan.value?.ok) return;
@@ -294,24 +283,6 @@ function handleEscape(): boolean {
   return false;
 }
 defineExpose({ handleEscape });
-onMounted(async () => {
-  if (props.initialBundleImport) {
-    editing.value = null;
-    deleting.value = "";
-    error.value = "";
-    statusMessage.value = "";
-    bundleText.value = "";
-    importingBundle.value = true;
-  }
-  inActionPopup.value = await isEphemeralActionPopup();
-  if (props.initialBundleImport) {
-    await nextTick();
-    chooseBundleBtn.value?.focus();
-    chooseBundleBtn.value
-      ?.closest(".bundle-import-panel")
-      ?.scrollIntoView({ block: "nearest" });
-  }
-});
 onUnmounted(() => {
   clearTimeout(statusTimer);
 });
@@ -543,17 +514,25 @@ onUnmounted(() => {
           type="button"
           class="secondary-button compact export-bundle-current"
           :disabled="busy"
-          @click="downloadBundle('environment')"
+          @click="copyBundle('environment')"
         >
-          <Download :size="14" />导出当前环境
+          <Copy :size="14" />复制当前环境
         </button>
         <button
           type="button"
           class="secondary-button compact export-bundle-all"
           :disabled="busy"
+          @click="copyBundle('all')"
+        >
+          <Copy :size="14" />复制全部环境
+        </button>
+        <button
+          type="button"
+          class="secondary-button compact download-bundle-all"
+          :disabled="busy"
           @click="downloadBundle('all')"
         >
-          <Download :size="14" />导出全部环境
+          <Download :size="14" />下载备份
         </button>
         <button
           type="button"
@@ -571,42 +550,18 @@ onUnmounted(() => {
       @submit.prevent="submitBundleImport"
     >
       <h3>导入环境备份包</h3>
-      <p v-if="standalone" class="info-box">
-        <Info :size="16" />独立窗口模式：点击「选择文件」或拖入文件即可导入，窗口不会自动关闭。
-      </p>
-      <div
-        class="field import-dropzone"
-        :class="{ 'is-dragging': draggingFile }"
-        @dragover.prevent="draggingFile = true"
-        @dragleave="draggingFile = false"
-        @drop.prevent="dropBundleFile"
-      >
+      <div class="field">
         <div class="values-heading">
           <label for="bundle-import-text">粘贴备份包 JSON</label
           ><button
-            ref="chooseBundleBtn"
             type="button"
-            class="text-button"
+            class="text-button paste-bundle-button"
             :disabled="busy"
-            :title="
-              inActionPopup
-                ? '将在独立窗口中选择文件，避免弹窗自动关闭'
-                : '从本地文件读取备份包 JSON'
-            "
-            @click="triggerBundleFile"
+            @click="pasteBundleFromClipboard"
           >
-            <FileUp :size="14" />选择文件
+            <ClipboardPaste :size="14" />从剪贴板粘贴
           </button>
         </div>
-        <input
-          ref="bundleFileInput"
-          class="visually-hidden"
-          type="file"
-          accept=".json,application/json"
-          aria-label="选择备份包 JSON 文件"
-          :disabled="busy"
-          @change="chooseBundleFile"
-        />
         <textarea
           id="bundle-import-text"
           ref="bundleTextarea"
@@ -614,7 +569,7 @@ onUnmounted(() => {
           rows="4"
           spellcheck="false"
           :disabled="busy"
-          placeholder='粘贴或拖入 request-helper.bundle 格式的 JSON 文件'
+          placeholder="粘贴 request-helper.bundle 格式的 JSON，或点右上角「从剪贴板粘贴」"
         />
       </div>
       <div class="field">

@@ -576,97 +576,72 @@ try {
   await snapshot("bundle-imported");
   passed("environment bundle imports inside EnvironmentManager with inline status and zero toast overlap");
 
-  // 6. Standalone import window auto-opens bundle import and site import preserves sourceTabId
-  const standaloneBundleFile = resolve(profile, "standalone-bundle.json");
-  await writeFile(
-    standaloneBundleFile,
-    JSON.stringify({
-      format: "request-helper.bundle",
-      version: 1,
-      scope: "environment",
-      redacted: false,
-      exportedAt: new Date().toISOString(),
-      environments: [
-        {
-          name: "独立窗口导入",
-          rules: [
-            {
-              kind: "header",
-              key: "X-Standalone",
-              value: "ok",
-              enabled: true,
-              scope: "global",
-              pattern: "",
-              includeSubdomains: true,
-              operation: "set",
-            },
-          ],
-        },
-      ],
-    }),
-  );
-  const { targetId: standaloneBundleId } = await cdp("Target.createTarget", {
-    url: `chrome-extension://${extensionId}/popup.html?standalone=1&view=bundle-import`,
+  // 6. Clipboard round-trip bundle export/import stays inside popup with zero extra windows
+  await cdp("Browser.grantPermissions", {
+    origin: `chrome-extension://${extensionId}`,
+    permissions: ["clipboardReadWrite"],
   });
-  const { sessionId: standaloneBundle } = await cdp("Target.attachToTarget", {
-    targetId: standaloneBundleId,
-    flatten: true,
-  });
-  await until(
-    () =>
-      evaluate(
-        standaloneBundle,
-        'document.documentElement.dataset.surface === "standalone" && !!document.querySelector(".bundle-import-panel input[type=file]")',
-      ),
-    "standalone bundle import view",
+  const beforeTargets = (await cdp("Target.getTargets")).targetInfos.filter(
+    (t) => t.url.startsWith(`chrome-extension://${extensionId}/popup.html`),
   );
-  const { root: bundleDom } = await cdp("DOM.getDocument", {}, standaloneBundle);
-  const { nodeId: bundleFileNode } = await cdp(
-    "DOM.querySelector",
-    { nodeId: bundleDom.nodeId, selector: '.bundle-import-panel input[type="file"]' },
-    standaloneBundle,
+  const copyBundleRect = await evaluate(
+    popup,
+    '(() => {const el=document.querySelector(".export-bundle-current"); el.scrollIntoView({block:"nearest"}); const r=el.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2};})()',
   );
   await cdp(
-    "DOM.setFileInputFiles",
-    { nodeId: bundleFileNode, files: [standaloneBundleFile] },
-    standaloneBundle,
+    "Input.dispatchMouseEvent",
+    { type: "mousePressed", button: "left", clickCount: 1, ...copyBundleRect },
+    popup,
+  );
+  await cdp(
+    "Input.dispatchMouseEvent",
+    { type: "mouseReleased", button: "left", clickCount: 1, ...copyBundleRect },
+    popup,
   );
   await until(
     () =>
       evaluate(
-        standaloneBundle,
-        '!!document.querySelector(".bundle-plan-row") && document.querySelector(".bundle-plan-row").textContent.includes("独立窗口导入")',
+        popup,
+        'document.querySelector(".inline-status")?.textContent?.includes("已复制当前环境备份 JSON")',
       ),
-    "standalone bundle plan rendered",
+    "bundle copied to clipboard",
   );
-  await evaluate(standaloneBundle, 'document.querySelector(".bundle-import-submit").click()');
+  await evaluate(popup, 'document.querySelector(".import-bundle-open").click()');
+  await until(
+    () => evaluate(popup, '!!document.querySelector(".paste-bundle-button")'),
+    "paste bundle button ready",
+  );
+  const pasteBundleRect = await evaluate(
+    popup,
+    '(() => {const el=document.querySelector(".paste-bundle-button"); el.scrollIntoView({block:"nearest"}); const r=el.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2};})()',
+  );
+  await cdp(
+    "Input.dispatchMouseEvent",
+    { type: "mousePressed", button: "left", clickCount: 1, ...pasteBundleRect },
+    popup,
+  );
+  await cdp(
+    "Input.dispatchMouseEvent",
+    { type: "mouseReleased", button: "left", clickCount: 1, ...pasteBundleRect },
+    popup,
+  );
   await until(
     () =>
       evaluate(
-        standaloneBundle,
-        'document.querySelector(".inline-status")?.textContent?.includes("已导入 1 个环境")',
+        popup,
+        'document.querySelector("#bundle-import-text").value.includes("request-helper.bundle") && !!document.querySelector(".bundle-plan-row")',
       ),
-    "standalone bundle imported",
+    "bundle pasted from clipboard into plan",
   );
-  await cdp("Target.closeTarget", { targetId: standaloneBundleId });
-
-  const { targetId: standaloneSiteId } = await cdp("Target.createTarget", {
-    url: `chrome-extension://${extensionId}/popup.html?standalone=1&view=transfer-import&target=site&sourceTabId=${ctx.tabId}`,
-  });
-  const { sessionId: standaloneSite } = await cdp("Target.attachToTarget", {
-    targetId: standaloneSiteId,
-    flatten: true,
-  });
-  await until(
-    () =>
-      evaluate(
-        standaloneSite,
-        `!!document.querySelector(".transfer-panel") && document.querySelector(".transfer-destination strong")?.textContent === ${JSON.stringify(`127.0.0.1:${port}`)}`,
-      ),
-    "standalone site transfer preserves sourceTabId context",
+  const afterTargets = (await cdp("Target.getTargets")).targetInfos.filter(
+    (t) => t.url.startsWith(`chrome-extension://${extensionId}/popup.html`),
   );
-  await cdp("Target.closeTarget", { targetId: standaloneSiteId });
-  passed("standalone import window handles file selection and sourceTabId site context cleanly");
+  assert.equal(afterTargets.length, beforeTargets.length);
+  assert.equal(
+    await evaluate(popup, '!!document.querySelector("input[type=file]")'),
+    false,
+  );
+  passed("clipboard bundle export/import runs in-popup without extra windows or file inputs");
 
   await writeFile(
     resolve(evidence, "report.json"),

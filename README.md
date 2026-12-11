@@ -8,9 +8,9 @@
 
 无需安装 Node.js，也不需要运行开发命令。Chrome 版本需为 **132 或更新版本**。
 
-1. 打开仓库的 [Actions → 手动打包 ZIP](https://github.com/ZhaoJiSen/request_assistant/actions/workflows/package.yml)，点击 **Run workflow**。
-2. 选择代码分支，输入版本号（如 `2.3.0`），再次点击 **Run workflow**。
-3. 等待运行成功，在仓库的 [Releases](https://github.com/ZhaoJiSen/request_assistant/releases) 找到对应版本，下载附件 `request-helper-2.3.0-chrome.zip`，解压到准备长期保留的目录。
+1. 打开仓库的 [Actions → 手动打包 ZIP](https://github.com/Wipclub/request_assistant/actions/workflows/package.yml)，点击 **Run workflow**。
+2. 选择代码分支，输入版本号（如 `2.3.2`），再次点击 **Run workflow**。
+3. 等待运行成功，在仓库的 [Releases](https://github.com/Wipclub/request_assistant/releases) 找到对应版本，下载附件 `request-helper-2.3.2-chrome.zip`，解压到准备长期保留的目录。
 4. 打开 `chrome://extensions/`，开启右上角「开发者模式」；点击「加载已解压的扩展程序」，选择包含 **`manifest.json`** 的解压目录。
 5. 在工具栏固定「请求助手」，打开需要调试的网站后点击插件图标。首次替换其他旧版插件时先停用旧版，避免重复修改请求。
 
@@ -136,13 +136,13 @@ evidence/                   页面截图、录像、浏览器验证报告
 
 ### 批量导入、cURL 粘贴与脱敏配置备份
 
-三个标签页右上角均提供“导入 / 导出”。导入支持直接粘贴、DevTools「Copy as cURL」（Bash 或 Windows CMD）或选择 JSON / TXT 文件，先解析、检查新增/覆盖/跳过，再确认写入。
+三个标签页右上角均提供“导入 / 导出”。导入全部留在原弹窗内完成，支持直接粘贴、一键「从剪贴板粘贴」以及 DevTools「Copy as cURL」（Bash 或 Windows CMD），先解析、检查新增/覆盖/跳过，再确认写入。
 
-- **Header**：每行 `X-Environment: staging`；支持 `{ "X-Environment": "staging" }`、规则 JSON，以及直接粘贴 cURL（自动识别 `-H` 请求头、过滤浏览器传输头并回填目标域名）。
-- **请求 Cookie**：粘贴 `tenant=shanghai; debug=1`、`Cookie: ...`、cURL 中的 Cookie，或规则 JSON。它只修改请求头。
-- **网站 Cookie**：粘贴 Cookie 字符串、cURL Cookie，或导入 Chrome Cookie 数组/插件导出的 Cookie JSON。JSON 会保留 Cookie 属性；字符串覆盖同一项时保留已有属性，新建项使用当前主机与 `/`。
-- **脱敏配置备份包**：在「管理环境」底部支持导出单个或全部环境为 `request-helper.bundle` JSON（默认开启敏感 Token/Cookie/Authorization 脱敏，便于团队分享），也支持整包预览与按冲突策略导入。
-- 默认跳过已有项，选“覆盖”才修改现有值。规则重复判断包含生效范围；网站 Cookie 包含名称、Domain、Path 与分区。一次最多 500 条，输入/文件最大 1 MB。
+- **Header**：每行 `X-Environment: staging`；支持 `{ "X-Environment": "staging" }`、导出的规则 JSON，以及直接粘贴 cURL（自动识别 `-H` 请求头、过滤浏览器传输头并回填目标域名）。
+- **请求 Cookie**：粘贴 `tenant=shanghai; debug=1`、`Cookie: ...`、cURL 中的 Cookie，或导出的规则 JSON。它只修改请求头。
+- **网站 Cookie**：粘贴 Cookie 字符串、cURL Cookie，或 Chrome Cookie 数组 / 插件导出的 Cookie JSON。JSON 会保留 Cookie 属性；字符串覆盖同一项时保留已有属性，新建项使用当前主机与 `/`。
+- **脱敏配置备份包**：在「管理环境」底部支持复制当前环境或全部环境为 `request-helper.bundle` JSON（默认对敏感 Token / Cookie / Authorization 脱敏，也支持下载文件留存），导入时点击「从剪贴板粘贴」或直接粘贴即可整包预览并写入。
+- 默认跳过已有项，选“覆盖”才修改现有值。规则重复判断包含生效范围；网站 Cookie 包含名称、Domain、Path 与分区。一次最多 500 条，单次粘贴内容最大 1 MB。
 - 规则只操作当前环境；网站 Cookie 与环境无关。导出当前标签的全部内容，不受搜索筛选影响，规则包括已停用项。
 - 导出支持复制或下载 JSON，可再次导入。包含明文 Cookie / Token，请妥善保管。
 - 网站 Cookie 由浏览器逐条写入，部分拒绝时会显示具体结果并保留失败项，修改后可再次预览重试。

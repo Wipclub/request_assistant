@@ -431,15 +431,18 @@ try {
   await reloadPopup();
   await click(".import-button");
   await visible("#import-text");
-  const { root: dom } = await cdp("DOM.getDocument", {}, popup);
-  const { nodeId: fileNode } = await cdp(
-    "DOM.querySelector",
-    { nodeId: dom.nodeId, selector: 'input[type="file"]' },
+  const pasteRect = await evaluate(
+    popup,
+    "(() => {const r=document.querySelector('.paste-clipboard-button').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()",
+  );
+  await cdp(
+    "Input.dispatchMouseEvent",
+    { type: "mousePressed", button: "left", clickCount: 1, ...pasteRect },
     popup,
   );
   await cdp(
-    "DOM.setFileInputFiles",
-    { nodeId: fileNode, files: [resolve(downloads, downloadFile)] },
+    "Input.dispatchMouseEvent",
+    { type: "mouseReleased", button: "left", clickCount: 1, ...pasteRect },
     popup,
   );
   await until(
@@ -448,13 +451,13 @@ try {
         popup,
         "document.querySelector('#import-text').value.includes('request-helper.rules')",
       ),
-    "file loaded",
+    "clipboard loaded",
   );
   await confirmImport();
   assert.equal((await message("STATE")).config.rules.length, 8);
   assert.equal((await echo())["x-batch"], "replacement");
   passed(
-    "downloaded rules import through the actual file input into a separate environment",
+    "exported rules paste directly from clipboard into a separate environment",
   );
 
   await click("#tab-cookie");

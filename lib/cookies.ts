@@ -7,18 +7,8 @@ export function domainMatches(hostname: string, domain: string): boolean {
 }
 export async function currentContext(
   api: typeof chrome,
-  tabId?: number,
 ): Promise<Context | null> {
-  let tab: chrome.tabs.Tab | undefined;
-  if (typeof tabId === "number" && Number.isInteger(tabId) && tabId >= 0) {
-    try {
-      tab = await api.tabs.get(tabId);
-    } catch {
-      return null;
-    }
-  } else {
-    [tab] = await api.tabs.query({ active: true, currentWindow: true });
-  }
+  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
   if (!tab?.url || !/^https?:\/\//i.test(tab.url)) return null;
   const url = new URL(tab.url);
   const stores = await api.cookies.getAllCookieStores();
